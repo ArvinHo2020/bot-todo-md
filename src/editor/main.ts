@@ -22,11 +22,12 @@ import { isSettledWork, itemRank, sameBot, workerForItem } from '../bots'
 import {
   applyRemoteDone,
   assignTask,
-  cycleTaskState,
   findItem,
   importOpenTasks,
   insertLineAfter,
   linkAssignedItems,
+  mergeZentaoBugs,
+  nextState,
   parseDocument,
   parseTaskLine,
   renderTask,
@@ -35,8 +36,10 @@ import {
   setTaskState,
   sortTaskLines,
   type ParsedTask,
+  type TaskState,
   type TodoDoc
 } from '../markdown'
+import { effectiveTaskState, type ZentaoLineState, type ZentaoStates } from '../zentao'
 import { classifyLines, isSafeUrl, parseInline, type InlineNode, type LineKind } from './markdown-view'
 import { start } from './sync'
 import { STYLE } from './style'
@@ -49,9 +52,15 @@ type State = {
   snapshot: BotsSnapshot | null
   assignments: Assignment[]
   pickedBot: Record<number, string>
-  busy: '' | 'sync' | 'import' | 'assign' | 'detail' | 'comment'
+  busy: '' | 'sync' | 'import' | 'zentao' | 'assign' | 'detail' | 'comment'
   notice: string
   error: string
+  /** The shared `zentao:<id> -> state` table every open editor draws its ZT badges from. */
+  zentaoStates: ZentaoStates
+  /** The Zentao script the last sync used, and what it said when it failed. */
+  zentaoScript: string
+  zentaoError: string
+  zentaoFetchedAt: number
   /** What the person typed into the quick-add row, kept across repaints. */
   draft: string
   /** The task line the detail panel is showing, by its index in the document. */
@@ -123,6 +132,10 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
     busy: '',
     notice: '',
     error: '',
+    zentaoStates: {},
+    zentaoScript: '',
+    zentaoError: '',
+    zentaoFetchedAt: 0,
     draft: '',
     selected: null,
     detail: null,
@@ -209,6 +222,11 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
     return parseDocument(state.text, { botNames: botNames() })
   }
 
+  /** The badge a line shows: the shared table wins for a ZT-bound line, its own token otherwise. */
+  function effectiveState(task: ParsedTask): TaskState {
+    return effectiveTaskState(task, state.zentaoStates)
+  }
+
   function saveText(next: string, structural = true): void {
     if (next !== state.text) {
       state.text = next
@@ -272,7 +290,7 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
   }
 
   function remoteDone(task: ParsedTask): boolean {
-    return task.state === 'pending' && taskItem(task)?.status === 'done'
+    return effectiveState(task) === 'pending' && taskItem(task)?.status === 'done'
   }
 
   /* -------------------------------- bot data -------------------------------- */
@@ -283,6 +301,14 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
       state.assignments = Array.isArray(raw) ? raw : []
     } catch {
       state.assignments = []
+    }
+  }
+
+  async function loadZentaoStates(): Promise<void> {
+    try {
+      state.zentaoStates = await frame.plugin.request('zentao.states', undefined, { timeoutMs: 30_000 })
+    } catch {
+      /* the worker may not be up yet; badges then follow each line's own token */
     }
   }
 
@@ -330,8 +356,15 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
       '把所有 Bot 当前进行中的任务追加到列表末尾，按 @Bot + #item 去重'
     )
     importButton.disabled = busy || readOnly
+    const zentao = button(
+      state.busy === 'zentao' ? '禅道同步中…' : '同步禅道',
+      'btn',
+      () => void syncZentao(),
+      '取“指派给我 + 未关闭”的禅道缺陷，更新当前 md；只读，不回写禅道'
+    )
+    zentao.disabled = busy || readOnly
 
-    actions.append(interactive, source, sync, importButton)
+    actions.append(interactive, source, sync, importButton, zentao)
     toolbar.append(actions)
   }
 
@@ -342,14 +375,24 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
 
     const status = el('div', 'status')
     if (state.busy) {
-      status.append(span('', `${state.busy === 'sync' ? '同步中' : state.busy === 'import' ? '导入中' : state.busy === 'comment' ? '发送中' : '处理中'}…`))
+      const label =
+        state.busy === 'sync'
+          ? '同步中'
+          : state.busy === 'import'
+            ? '导入中'
+            : state.busy === 'zentao'
+              ? '禅道同步中'
+              : state.busy === 'comment'
+                ? '发送中'
+                : '处理中'
+      status.append(span('', `${label}…`))
     }
     if (state.error) status.append(span('error', `⚠ ${state.error}`))
     else if (state.notice) status.append(span('notice', state.notice))
     else if (state.snapshot) {
       const doc = currentDoc()
       const tasks = doc.lines.filter((line) => line.task).length
-      const done = doc.lines.filter((line) => line.task?.state === 'done').length
+      const done = doc.lines.filter((line) => line.task && effectiveState(line.task) === 'done').length
       status.append(
         span(
           '',
@@ -376,40 +419,65 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
   function renderDiagnostics(): void {
     diagnostics.replaceChildren()
     const snapshot = state.snapshot
-    if (!snapshot) {
+    const hasZentao = Boolean(state.zentaoScript || state.zentaoError || state.zentaoFetchedAt)
+    if (!snapshot && !hasZentao) {
       diagnostics.hidden = true
       return
     }
     diagnostics.hidden = false
-    const errors = errorRows(snapshot)
+    const errors = snapshot ? errorRows(snapshot) : []
     const listFailed = errors.some((error) => error.bot === '')
 
-    const row = el('div', 'diag-row')
-    row.append(span('diag-label', 'CLI'))
-    const cli = code(snapshot.cli || '未解析到')
-    cli.className = 'diag-cli'
-    cli.title = snapshot.cli || '没有找到可用的 orca CLI；展开错误查看尝试过的路径'
-    row.append(cli, span('diag-sep', '·'), span('diag-label', '环境'))
-    const environment = span('diag-env', snapshot.environment || '本机')
-    environment.title = snapshot.environment
-      ? `所有 Bot 命令都带 --environment ${snapshot.environment}；派发带 --on ${snapshot.environment}`
-      : '不传 --environment，读写这台机器的 Orca'
-    row.append(environment)
+    if (snapshot) {
+      const row = el('div', 'diag-row')
+      row.append(span('diag-label', 'CLI'))
+      const cli = code(snapshot.cli || '未解析到')
+      cli.className = 'diag-cli'
+      cli.title = snapshot.cli || '没有找到可用的 orca CLI；展开错误查看尝试过的路径'
+      row.append(cli, span('diag-sep', '·'), span('diag-label', '环境'))
+      const environment = span('diag-env', snapshot.environment || '本机')
+      environment.title = snapshot.environment
+        ? `所有 Bot 命令都带 --environment ${snapshot.environment}；派发带 --on ${snapshot.environment}`
+        : '不传 --environment，读写这台机器的 Orca'
+      row.append(environment)
 
-    if (errors.length > 0) {
-      const toggle = button(
-        `${state.showErrors ? '▾' : '▸'} ${errors.length} 条 CLI 错误`,
-        listFailed ? 'diag-toggle danger' : 'diag-toggle',
-        () => {
-          state.showErrors = !state.showErrors
-          renderDiagnostics()
-        },
-        state.showErrors ? '收起失败的命令' : '展开失败的 Bot 命令和错误原文'
-      )
-      toggle.setAttribute('aria-expanded', String(state.showErrors))
-      row.append(toggle)
+      if (errors.length > 0) {
+        const toggle = button(
+          `${state.showErrors ? '▾' : '▸'} ${errors.length} 条 CLI 错误`,
+          listFailed ? 'diag-toggle danger' : 'diag-toggle',
+          () => {
+            state.showErrors = !state.showErrors
+            renderDiagnostics()
+          },
+          state.showErrors ? '收起失败的命令' : '展开失败的 Bot 命令和错误原文'
+        )
+        toggle.setAttribute('aria-expanded', String(state.showErrors))
+        row.append(toggle)
+      }
+      diagnostics.append(row)
     }
-    diagnostics.append(row)
+
+    // The Zentao script's own row: which file ran, when, and — in red below — its error verbatim.
+    if (hasZentao) {
+      const row = el('div', 'diag-row zentao-row')
+      row.append(span('diag-label', '禅道'))
+      const script = code(state.zentaoScript || '未找到脚本')
+      script.className = 'diag-cli'
+      script.title = state.zentaoScript || '在插件设置 zentaoScript 里填查询脚本的绝对路径'
+      row.append(script)
+      if (state.zentaoFetchedAt) {
+        row.append(span('diag-sep', '·'), span('diag-env', `同步于 ${relativeTime(state.zentaoFetchedAt)}`))
+      }
+      if (state.zentaoError) row.append(span('diag-sep', '·'), span('diag-error-inline', '同步失败'))
+      diagnostics.append(row)
+      if (state.zentaoError) {
+        const zentaoBox = el('div', 'diag-errors has-fatal')
+        const line = el('div', 'diag-error fatal zentao')
+        line.append(span('diag-what', '禅道脚本 失败'), span('diag-msg', state.zentaoError))
+        zentaoBox.append(line)
+        diagnostics.append(zentaoBox)
+      }
+    }
 
     if (errors.length === 0 || !state.showErrors) return
     const box = el('div', listFailed ? 'diag-errors has-fatal' : 'diag-errors')
@@ -505,11 +573,73 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
     }
   }
 
+  /**
+   * Pulls the "assigned to me, unclosed" Zentao bugs and merges them into this file. Read-only:
+   * the script only queries, and nothing is ever sent back to Zentao.
+   */
+  async function syncZentao(): Promise<void> {
+    if (state.busy) return
+    state.error = ''
+    state.notice = ''
+    setBusy('zentao')
+    try {
+      const lines: ZentaoLineState[] = []
+      for (const line of currentDoc().lines) {
+        if (!line.task || line.task.zentao === null) continue
+        lines.push({ id: line.task.zentao, status: line.task.state, title: line.task.title })
+      }
+      const result = await frame.plugin.request('zentao.sync', { lines }, { timeoutMs: 120_000 })
+      state.zentaoScript = result.script
+      state.zentaoStates = result.states
+      state.zentaoFetchedAt = result.fetchedAt
+      state.zentaoError = result.ok ? '' : result.error ?? '未知错误'
+      if (!result.ok) {
+        state.error = `禅道同步失败：${state.zentaoError}`
+        showToast(state.error, 'error')
+        return
+      }
+      const merged = mergeZentaoBugs(currentDoc(), result.bugs)
+      if (merged.added + merged.updated > 0) saveText(serializeDocument(merged.doc))
+      else render()
+      const parts = [`禅道 ${result.bugs.length} 个未关闭缺陷`]
+      if (merged.added) parts.push(`新增 ${merged.added} 行`)
+      if (merged.updated) parts.push(`更新 ${merged.updated} 行`)
+      if (merged.markedDone) parts.push(`${merged.markedDone} 个标为 done`)
+      if (merged.added + merged.updated === 0) parts.push('没有变化')
+      state.notice = parts.join('，')
+      showToast(state.notice)
+      if (state.selected !== null) void loadDetail(state.selected, false)
+    } catch (error) {
+      state.zentaoError = describeError(error)
+      state.error = `禅道同步失败：${state.zentaoError}`
+      showToast(state.error, 'error')
+    } finally {
+      setBusy('')
+      render()
+    }
+  }
+
+  /** Writes one clicked badge into the shared table; the worker's event repaints other editors. */
+  async function persistZentaoState(id: number, status: TaskState, title: string): Promise<void> {
+    try {
+      state.zentaoStates = await frame.plugin.request(
+        'zentao.setState',
+        { id, status, title },
+        { timeoutMs: 30_000 }
+      )
+      render()
+    } catch (error) {
+      state.error = `写入禅道状态失败：${describeError(error)}`
+      renderFooter()
+      renderDiagnostics()
+    }
+  }
+
   async function assignLine(index: number): Promise<void> {
     if (state.busy) return
     const task = currentDoc().lines[index]?.task
     if (!task) return
-    if (task.state === 'done') {
+    if (effectiveState(task) === 'done') {
       showToast('已完成的任务无需指派', 'error')
       return
     }
@@ -536,6 +666,7 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
       await loadAssignments()
       state.panelNote = ''
       saveText(serializeDocument(assignTask(currentDoc(), index, result.botName)))
+      if (task.zentao !== null) void persistZentaoState(task.zentao, 'pending', task.title)
       showToast(`已派发给 @${result.botName}，本行已变为 [pending]`)
       if (state.selected !== null) void loadDetail(state.selected, false)
     } catch (error) {
@@ -548,28 +679,28 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
   }
 
   function markDone(index: number): void {
-    state.error = ''
-    // Moving a task to done keeps the list in its canonical order: active first, finished last.
-    saveText(serializeDocument(sortTaskLines(setTaskState(currentDoc(), index, 'done')).doc))
-    state.notice = '已更新为 [done]'
-    showToast(state.notice)
-    if (state.selected !== null) {
-      const doc = currentDoc()
-      if (state.selected === index) {
-        state.selected = doc.lines.findIndex((line, i) => i >= index && line.task?.state === 'done')
-      }
-      void loadDetail(state.selected, false)
-    }
+    const wasSelected = state.selected === index
+    setState(index, 'done')
+    if (!wasSelected) return
+    // Follow the task into the finished run at the bottom of the list.
+    const doc = currentDoc()
+    state.selected = doc.lines.findIndex(
+      (line, i) => i >= index && line.task !== null && effectiveState(line.task) === 'done'
+    )
+    if (state.selected >= 0) void loadDetail(state.selected, false)
+    else closeDetail()
   }
 
-  /** Moves a task to an explicit state, keeping the canonical order. */
-  function setState(index: number, next: 'todo' | 'pending' | 'done'): void {
+  /** Moves a task to an explicit state, keeping the canonical order and the shared ZT table. */
+  function setState(index: number, next: TaskState): void {
     const task = currentDoc().lines[index]?.task
-    if (!task || task.state === next) return
+    if (!task || effectiveState(task) === next) return
     state.error = ''
     saveText(serializeDocument(sortTaskLines(setTaskState(currentDoc(), index, next)).doc))
+    // A bound Zentao bug records the click in the table every open editor draws from.
+    if (task.zentao !== null) void persistZentaoState(task.zentao, next, task.title)
     showToast(`已更新为 [${next}]`)
-    void loadDetail(state.selected, false)
+    if (state.selected !== null) void loadDetail(state.selected, false)
   }
 
   /* ------------------------------ detail panel ------------------------------ */
@@ -766,7 +897,8 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
 
   /** The right end of a task line: a bot chip, or the picker an unassigned todo needs. */
   function rowAccessory(index: number, task: ParsedTask): HTMLElement {
-    if (task.state === 'todo' || (task.state === 'pending' && !task.bot)) {
+    const shown = effectiveState(task)
+    if (shown === 'todo' || (shown === 'pending' && !task.bot)) {
       const box = el('div', 'row-assign')
       box.append(botSelect(index, task.bot, 'row-action'))
       const assign = button('指派', 'btn btn-xs row-action', () => void assignLine(index), '发往该 Bot 的 Home Chat')
@@ -785,9 +917,10 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
    * bot status tucked underneath, clearly indented so it reads as belonging to the line above.
    */
   function taskRow(index: number, task: ParsedTask, finished: boolean): HTMLElement {
+    const shown = effectiveState(task)
     const block = el('div', 'task-block')
     block.dataset.index = String(index)
-    block.dataset.state = task.state
+    block.dataset.state = shown
     if (finished) block.classList.add('finished')
     if (state.selected === index) block.classList.add('selected')
 
@@ -806,10 +939,10 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
 
     // The Markdown line itself: marker, status tag, @Bot, title, #item — exactly as written.
     row.append(span('marker', `${task.prefix.trimEnd()} `))
-    const badge = button(`[${task.state}]`, `badge ${task.state}`, () => {
-      state.error = ''
-      saveText(serializeDocument(sortTaskLines(cycleTaskState(currentDoc(), index)).doc))
-      if (state.selected !== null) void loadDetail(state.selected, false)
+    const badge = button(`[${shown}]`, `badge ${shown}`, () => {
+      const current = currentDoc().lines[index]?.task
+      if (!current) return
+      setState(index, nextState(effectiveState(current)))
     }, '点击切换状态：todo → pending → done → todo')
     badge.disabled = readOnly
     row.append(badge)
@@ -818,8 +951,9 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
       row.append(span(known ? 'who' : 'who unknown', `@${task.bot}`), ' ')
     }
     // A finished title keeps its strike-through and drops back one level.
-    row.append(rendered(task.title, task.state === 'done' ? 'task-title done' : 'task-title'))
+    row.append(rendered(task.title, shown === 'done' ? 'task-title done' : 'task-title'))
     if (task.item !== null) row.append(' ', span('ref', `#${task.item}`))
+    if (task.zentao !== null) row.append(' ', span('ref zt', `ZT-${task.zentao}`))
     row.append(rowAccessory(index, task))
 
     block.append(row)
@@ -833,7 +967,8 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
   function taskDetailLine(task: ParsedTask): HTMLElement | null {
     const item = taskItem(task)
     const worker = taskWorker(task)
-    if (task.state === 'todo' || (!task.bot && task.item === null)) {
+    const shown = effectiveState(task)
+    if (shown === 'todo' || (!task.bot && task.item === null)) {
       // An unassigned todo has no bot detail worth a second line.
       return null
     }
@@ -841,7 +976,7 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
     line.dataset.strip = 'detail'
 
     const parts: (string | HTMLElement)[] = []
-    if (remoteDone(task) || item?.status === 'needs_you') {
+    if (remoteDone(task) || (shown !== 'done' && item?.status === 'needs_you')) {
       parts.push(span('needs', '需要你确认'))
     } else if (item) {
       parts.push(ITEM_STATUS_TEXT[item.status] ?? item.status)
@@ -971,7 +1106,7 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
 
     // Active first, ordered by what needs the person soonest; finished ones go to the bottom.
     const active = tasks
-      .filter(({ task }) => task.state !== 'done')
+      .filter(({ task }) => effectiveState(task) !== 'done')
       .sort((a, b) => {
         const ai = taskItem(a.task)
         const bi = taskItem(b.task)
@@ -979,7 +1114,7 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
         if (rank !== 0) return rank
         return b.index - a.index
       })
-    const finished = tasks.filter(({ task }) => task.state === 'done')
+    const finished = tasks.filter(({ task }) => effectiveState(task) === 'done')
 
     const list = el('div', 'task-list')
     if (tasks.length === 0) {
@@ -1041,6 +1176,7 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
 
   function detailHead(task: ParsedTask, index: number): HTMLElement {
     const head = el('div', 'detail-head')
+    const shown = effectiveState(task)
 
     const titleRow = el('div', 'detail-title-row')
     const title = el('div', 'detail-title')
@@ -1078,13 +1214,14 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
     for (const option of ['todo', 'pending', 'done'] as const) {
       const cls = option === 'done' ? 's-done' : option === 'pending' ? 's-pending' : ''
       const b = button(option, cls, () => setState(index, option), `改为 [${option}]`)
-      b.setAttribute('aria-pressed', String(task.state === option))
+      b.setAttribute('aria-pressed', String(shown === option))
       b.disabled = readOnly
       seg.append(b)
     }
     meta.append(seg)
     if (task.bot) meta.append(span('chip-bot mine', `@${task.bot}`))
     if (task.item !== null) meta.append(span('chip-bot', `#${task.item}`))
+    if (task.zentao !== null) meta.append(span('chip-bot zt', `ZT-${task.zentao}`))
     const refresh = button('刷新', 'btn btn-xs btn-ghost', () => void loadDetail(index, true), '重新拉取该事项的详情')
     refresh.disabled = Boolean(state.busy)
     meta.append(refresh)
@@ -1176,8 +1313,9 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
 
     const detail: ItemDetail | null = state.detail
     const item = taskItem(task)
+    const shown = effectiveState(task)
 
-    if (task.state === 'todo' || (task.state === 'pending' && !task.bot)) {
+    if (shown === 'todo' || (shown === 'pending' && !task.bot)) {
       const section = el('div')
       section.append(span('section-label', '任务'))
       const note = el('div', 'muted-body')
@@ -1285,10 +1423,10 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
 
     const foot = el('div', 'detail-foot')
     const done = button(
-      task.state === 'done' ? '恢复为 pending' : '标为 done',
-      task.state === 'done' ? 'btn btn-xs' : 'btn btn-xs',
+      shown === 'done' ? '恢复为 pending' : '标为 done',
+      shown === 'done' ? 'btn btn-xs' : 'btn btn-xs',
       () => {
-        if (task.state === 'done') setState(index, 'pending')
+        if (shown === 'done') setState(index, 'pending')
         else markDone(index)
       }
     )
@@ -1326,7 +1464,7 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
   render()
 
   void (async () => {
-    await Promise.all([loadAssignments(), refreshSnapshot(false)])
+    await Promise.all([loadAssignments(), loadZentaoStates(), refreshSnapshot(false)])
     render()
   })()
 
@@ -1336,6 +1474,11 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
       await loadAssignments()
       render()
     })()
+  })
+
+  // Another editor (or this worker) changed a ZT state: redraw every ZT badge from the table.
+  const zentaoUpdated = frame.plugin.on('zentao.updated', () => {
+    void loadZentaoStates().then(() => render())
   })
 
   const assignmentsChanged = frame.storage.onDidChange((change) => {
@@ -1351,6 +1494,7 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
       window.clearInterval(clock)
       if (toastTimer) window.clearTimeout(toastTimer)
       botsUpdated.dispose()
+      zentaoUpdated.dispose()
       assignmentsChanged.dispose()
       outside.dispose()
       session.dispose()

@@ -11,7 +11,9 @@ import {
   importOpenTasks,
   insertLineAfter,
   linkAssignedItems,
+  mergeZentaoBugs,
   nextState,
+  normalizeZentaoTitle,
   parseDocument,
   parseTaskLine,
   removeLine,
@@ -122,7 +124,18 @@ test('renders a task line from fields', () => {
   assert.equal(taskLine('发版', 'pending', 'Alex', 12), '- [pending] @Alex 发版 #12')
   assert.equal(taskLine(' 空闲 ', 'todo'), '- [todo] 空闲')
   assert.equal(
-    renderTask({ prefix: '- ', state: 'done', stateToken: 'done', gap: ' ', bot: 'CI', title: '收尾', item: 8, tail: '' }),
+    renderTask({
+      prefix: '- ',
+      state: 'done',
+      stateToken: 'done',
+      gap: ' ',
+      bot: 'CI',
+      title: '收尾',
+      item: 8,
+      zentao: null,
+      zentaoSep: '',
+      tail: ''
+    }),
     '- [done] @CI 收尾 #8'
   )
 })
@@ -247,4 +260,96 @@ test('an empty document round-trips as one empty line', () => {
   const doc = parseDocument('')
   assert.equal(doc.lines.length, 1)
   assert.equal(serializeDocument(doc), '')
+})
+
+/* -------------------------------- Zentao refs -------------------------------- */
+
+test('parses a trailing ZT reference beside @Bot and #item, and keeps the separator', () => {
+  const raw = '- [pending] @Alex 修复审批结论保存失败 #39 · ZT-38103'
+  const task = parseTaskLine(raw, BOTS)!
+  assert.equal(task.bot, 'Alex')
+  assert.equal(task.title, '修复审批结论保存失败')
+  assert.equal(task.item, 39)
+  assert.equal(task.zentao, 38103)
+  assert.equal(task.zentaoSep, ' · ')
+  assert.equal(renderTask(task), raw)
+
+  const plain = parseTaskLine('- [todo] 修复回退历史审批人类型 ZT-37431')!
+  assert.equal(plain.title, '修复回退历史审批人类型')
+  assert.equal(plain.zentao, 37431)
+  assert.equal(plain.zentaoSep, ' ')
+  assert.equal(plain.state, 'todo')
+  assert.equal(renderTask(plain), '- [todo] 修复回退历史审批人类型 ZT-37431')
+})
+
+test('reads ZT- case-insensitively and writes the canonical spelling', () => {
+  const task = parseTaskLine('- [todo] 小写引用 zt-38103')!
+  assert.equal(task.zentao, 38103)
+  assert.equal(renderTask(task), '- [todo] 小写引用 ZT-38103')
+})
+
+test('a line without ZT keeps its exact bytes when re-rendered', () => {
+  const text = ['# 标题', '', '  缩进的说明', '- [pedding] @Alex 手写 #3', '- [todo] 没有引用'].join('\n')
+  const doc = parseDocument(text, { botNames: BOTS })
+  // Saving an untouched document is byte-for-byte; only a rewritten line canonicalizes its token.
+  assert.equal(serializeDocument(doc), text)
+
+  const canonical = parseDocument('- [pending] @Alex 手写 #3\n- [todo] 没有引用', { botNames: BOTS })
+  for (const line of canonical.lines) if (line.task) assert.equal(renderTask(line.task), line.raw)
+})
+
+test('merges existing ZT lines by number, keeping @Bot, #item and the separator', () => {
+  const text = '- [pending] @Alex 旧标题 #39 · ZT-38103'
+  const { doc, updated, added, markedDone } = mergeZentaoBugs(parseDocument(text, { botNames: BOTS }), [
+    { id: 38103, title: '新标题\n第二行', status: 'active' }
+  ])
+  assert.equal(updated, 1)
+  assert.equal(added, 0)
+  assert.equal(markedDone, 0)
+  assert.equal(serializeDocument(doc), '- [pending] @Alex 新标题 第二行 #39 · ZT-38103')
+})
+
+test('a resolved or closed ZT line becomes done; any other state is the person’s', () => {
+  const doc = parseDocument(
+    ['- [pending] @Alex 已解决 ZT-1', '- [pending] @Alex 已关闭 ZT-2', '- [pending] @Alex 还在改 ZT-3'].join('\n'),
+    { botNames: BOTS }
+  )
+  const merged = mergeZentaoBugs(doc, [
+    { id: 1, title: '已解决', status: 'resolved' },
+    { id: 2, title: '已关闭', status: 'closed' },
+    { id: 3, title: '还在改', status: 'active' }
+  ])
+  assert.equal(merged.markedDone, 2)
+  assert.equal(merged.updated, 2)
+  assert.equal(
+    serializeDocument(merged.doc),
+    ['- [done] @Alex 已解决 ZT-1', '- [done] @Alex 已关闭 ZT-2', '- [pending] @Alex 还在改 ZT-3'].join('\n')
+  )
+})
+
+test('appends unseen bug numbers as [todo] with no bot, once', () => {
+  const text = '# 清单\n\n- [pending] @Alex 已有 #1 ZT-1'
+  const bugs = [
+    { id: 1, title: '已有', status: 'active' },
+    { id: 9, title: '新的缺陷标题', status: 'active' },
+    { id: 9, title: '重复的编号', status: 'active' },
+    { id: 7, title: '已经关闭的不加', status: 'closed' }
+  ]
+  const first = mergeZentaoBugs(parseDocument(text, { botNames: BOTS }), bugs)
+  assert.equal(first.added, 1)
+  const out = serializeDocument(first.doc)
+  assert.ok(out.endsWith('- [todo] 新的缺陷标题 ZT-9'), out)
+  assert.ok(!out.includes('ZT-7'))
+  assert.ok(out.includes('- [pending] @Alex 已有 #1 ZT-1'))
+
+  // A second sync adds nothing and rewrites nothing.
+  const second = mergeZentaoBugs(first.doc, bugs)
+  assert.equal(second.added, 0)
+  assert.equal(second.updated, 0)
+  assert.equal(serializeDocument(second.doc), out)
+})
+
+test('Zentao titles lose line breaks and stop at 100 characters', () => {
+  assert.equal(normalizeZentaoTitle('一\n二\t三'), '一 二 三')
+  assert.equal(normalizeZentaoTitle('字'.repeat(120)).length, 100)
 })

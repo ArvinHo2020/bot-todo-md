@@ -1,12 +1,13 @@
 # Bot Todo Markdown
 
 An Orca plugin that edits `.todo.md` files in place: click status badges, assign a task to a bot's
-Home Chat, and read each bot's live item status under its row — while the file on disk stays plain,
-clean Markdown.
+Home Chat, bind Zentao bugs by number, and read each bot's live item status under its row — while
+the file on disk stays plain, clean Markdown.
 
 ```
 - [todo] 整理发版清单
 - [pending] @Alex 发版 1.1.0-12 #8
+- [pending] @Alex 修复审批结论保存失败 #39 · ZT-38103
 - [done] @CI 收尾 #5
 ```
 
@@ -25,9 +26,10 @@ clean Markdown.
 - **A worker** with `bots.snapshot`, `item.detail` (`orca bot item show`) and `item.comment`
   (`orca bot item comment`), so the panel reads and replies without leaving the editor.
 - **A toolbar** with the view switch, **↻ 同步 Bot** (refresh every bot; flip `[pending]` lines
-  whose item went `done` to `[done]`, and link just-assigned lines to their new item number) and
+  whose item went `done` to `[done]`, and link just-assigned lines to their new item number),
   **导入进行中** (append every open bot task the file does not list yet at the end of the list,
-  deduplicated by `@Bot + #item`, with no section heading).
+  deduplicated by `@Bot + #item`, with no section heading) and **同步禅道** (read the Zentao bugs
+  assigned to you that are still open, then merge them into the current file by `ZT-<id>`).
 - **A diagnostics strip** above the tasks: the orca executable that actually answered, the
   environment it read (「本机」 when none), and — when a command failed — an expandable list naming
   each bot, the command (`bot list`, `bot item list`, `bot work list`) and the CLI's own error,
@@ -44,9 +46,87 @@ clean Markdown.
 | `- [pending] @Bot 标题 #12` | assigned / in progress |
 | `- [pedding] @Bot 标题` | same as `pending` — the common misspelling parses, and saves back as `pending` |
 | `- [done] @Bot 标题 #12` | finished |
+| `- [todo] 标题 ZT-38103` | bound to Zentao bug 38103 |
+| `- [pending] @Alex 标题 #39 · ZT-38103` | the Orca item and the Zentao bug on one line |
+
+`#<n>` is an Orca item number; `ZT-<n>` is a Zentao bug number. They are independent and may sit on
+the same line. `ZT-` is case-insensitive when read (`zt-38103` works) and always written as
+`ZT-<number>`; at most one `ZT-` reference per line, at the end after an optional `·` separator.
+Lines without `ZT-` are untouched, so existing files keep their exact bytes.
 
 Headings, blank lines, prose and any other lines are kept byte for byte: only a line you act on is
 rewritten. Bot names may contain spaces (`@close ai`).
+
+## Zentao sync (`ZT-<id>`) — read-only
+
+**同步禅道** runs `get_zentao_assigned_bugs.py` and merges the bugs assigned to you that are still
+open into the file you have open. It only queries: the plugin never writes to Zentao, and it neither
+stores nor passes Zentao account or password — the script keeps its own machine-local defaults.
+
+Merge rules:
+
+- a line already carrying `ZT-<id>` gets the bug's current title. Its `@Bot`, `#item`, the separator
+  before `ZT-` and trailing whitespace survive the rewrite;
+- when Zentao reports `resolved` or `closed`, the line becomes `[done]`. Any other state marker is
+  the person's and is never overwritten;
+- an id the file does not list is appended at the end of the list as `- [todo] <title> ZT-<id>`,
+  with no bot. `closed` bugs are not appended;
+- deduplication is by `ZT-` number only, so pressing the button twice adds no duplicate line;
+- titles are folded to one line and cut at 100 characters.
+
+### Cross-file binding
+
+The worker keeps one state table in the plugin's own storage:
+`zentao:<id> -> { status, title, updatedAt }`. Clicking a `ZT-` row's badge writes that line, updates
+the table and broadcasts `zentao.updated`; every other open editor repaints its same-numbered rows
+from the table. Those other files are **not** rewritten — the table is the source of truth for the
+badge, while the text on disk stays theirs. Copying a `ZT-` line into another `.todo.md` therefore
+needs no extra step: the number identifies the task.
+
+This linkage only holds inside one Orca environment (one plugin storage). Two machines, or two Orca
+hosts, keep separate tables; nothing syncs between them.
+
+### The query script
+
+Set **Zentao query script** (`zentaoScript`) to the absolute path of
+`get_zentao_assigned_bugs.py`. When it is empty the plugin probes, in order:
+
+1. `~/.codex/skills/zentao-bug-query/scripts/get_zentao_assigned_bugs.py`
+2. `~/.claude/skills/zentao-bug-query/scripts/get_zentao_assigned_bugs.py`
+3. `%USERPROFILE%\.codex\skills\zentao-bug-query\scripts\get_zentao_assigned_bugs.py` (Windows)
+
+The script is run with `python3`; on Windows `python` is tried, then `py -3`. Every argument is one
+argv element passed to `execFile` — no shell string is built. It prints one JSON object; the plugin
+reads `bugs[].id`, `bugs[].title` and `bugs[].status` (plus `isLoginPage` and `recTotal`):
+
+```json
+{
+  "url": "https://…/my-work-bug-assignedTo-…html",
+  "isLoginPage": false,
+  "recTotal": 14,
+  "count": 14,
+  "bugs": [
+    {
+      "id": 38528,
+      "title": "自定义流程-批量审批：自动派遣全部选择是，批量审批时还是需要选择审批人",
+      "pri": 2,
+      "severity": 3,
+      "type": "codeerror",
+      "status": "active",
+      "assignedTo": "hewenqiang",
+      "productName": "…",
+      "openedBy": "…",
+      "openedDate": "…",
+      "confirmed": 0,
+      "url": "https://…/zentao/bug-view-38528.html"
+    }
+  ],
+  "htmlPath": null
+}
+```
+
+A missing script, a non-zero exit, unparseable output or a returned login page is shown in the
+diagnostics strip as a red row with the interpreter's own words, and the file is left unchanged.
 
 ## Files
 
@@ -56,7 +136,8 @@ src/markdown.ts         pure parse / mutate / serialize for the todo format
 src/bots.ts             snapshot and assignment types, bot-name matching
 src/cli.ts              the only code that runs `orca`: per-OS resolution, execFile argv arrays,
                         and cmd.exe quoting on Windows
-src/worker.ts           panel handlers: bots.snapshot, task.assign; storage cache; agent events
+src/zentao.ts           Zentao script probe, argv-only python runs, output parsing, state table
+src/worker.ts           panel handlers: bots.snapshot, task.assign, zentao.*; storage; events
 src/editor/entry.ts     the editor entry Orca loads
 src/editor/main.ts      the view (DOM, strips, quick-add row, both modes)
 src/editor/style.ts     the stylesheet (Orca --orca-* variables, light and dark)
@@ -74,7 +155,7 @@ orca plugin validate . --json
 orca plugin test . --json
 orca plugin check . --json
 orca plugin inspect . --json
-npm run typecheck   # needs tsc on PATH; the folder ships no node_modules
+npx -p typescript@5.9.3 tsc -p .   # the folder ships no node_modules; npx supplies tsc
 ```
 
 `tests/preview/render.test.ts` writes `.orca/preview/{light,dark,source}.html` — the exact DOM the
@@ -104,7 +185,7 @@ On every host that should have it:
 
 ```sh
 orca plugin install ArvinHo2020/bot-todo-md         # latest main
-orca plugin install ArvinHo2020/bot-todo-md@v0.1.1  # pinned release
+orca plugin install ArvinHo2020/bot-todo-md@v0.2.0  # pinned release
 ```
 
 Orca prints the access the plugin asks for and an approval fingerprint; approve that fingerprint.
@@ -132,6 +213,18 @@ Use `orca.exe` rather than `orca.cmd` when both exist: Orca's `orca.cmd` refuses
 `orchestration send`/`reply`, which the editor uses to assign a task to a bot. The plugin tries
 `orca.exe` first for that reason, and only routes a `.cmd`/`.bat` launcher through
 `cmd.exe /d /s /c` when that is the only option.
+
+## v0.2.0 — Zentao sync and cross-file binding
+
+- A trailing `ZT-<id>` binds a task line to a Zentao bug; `#<item>` keeps its Orca meaning and both
+  may sit on one line.
+- **同步禅道** reads the open bugs assigned to you (read-only) and merges them by number: titles
+  refresh, `resolved`/`closed` becomes `[done]`, and unseen numbers are appended as `[todo]`.
+- A badge click writes the shared `zentao:<id>` state table and broadcasts it; every open editor
+  draws same-numbered rows from that table without rewriting their text.
+- New setting **Zentao query script** (`zentaoScript`); empty probes `~/.codex`, `~/.claude`, and
+  `%USERPROFILE%\.codex` on Windows.
+- The plugin never stores or passes Zentao credentials, and never writes back to Zentao.
 
 ## v0.1.1 — reading another Orca host
 

@@ -198,6 +198,7 @@ body {
   user-select: text;
 }
 .diag-hint { color: var(--t-danger); font-size: 11.5px; font-weight: 500; }
+.diag-error-inline { color: var(--t-danger); font-size: 11.5px; font-weight: 600; }
 
 .btn {
   border: 1px solid var(--t-border);

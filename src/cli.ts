@@ -156,7 +156,8 @@ export const defaultExec: Exec = (file, args, options, callback) => {
 /** Codes that mean "this candidate could not be started", never "the CLI answered with an error". */
 const UNUSABLE_CODES = new Set(['ENOENT', 'EACCES', 'EPERM', 'EINVAL', 'ENOTDIR', 'EISDIR'])
 
-function missingBinary(error: ExecFailure | null): boolean {
+/** True when a candidate could not be started at all, so resolution may try the next one. */
+export function missingBinary(error: ExecFailure | null): boolean {
   return typeof error?.code === 'string' && UNUSABLE_CODES.has(error.code)
 }
 

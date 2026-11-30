@@ -307,6 +307,93 @@ test('agent.status.changed refreshes and posts bots.updated to open editors', as
   await run.deactivate()
 })
 
+/* ------------------------------ Zentao sync ------------------------------ */
+
+test('zentao.sync runs the script, seeds the table from the document and broadcasts', async () => {
+  const seen: string[] = []
+  worker.setZentaoRunner(async (options) => {
+    seen.push(options.script)
+    return {
+      ok: true,
+      value: {
+        isLoginPage: false,
+        recTotal: 2,
+        bugs: [
+          { id: 38103, title: '活动缺陷', status: 'active' },
+          { id: 37019, title: '已解决缺陷', status: 'resolved' }
+        ]
+      },
+      interpreter: 'python3'
+    }
+  })
+  const host = mockHost({ settings: { zentaoScript: ' /opt/zentao.py ' } })
+  const run = await mountWorker(worker, { host })
+
+  const result = await run.request('zentao.sync', {
+    lines: [{ id: 38103, status: 'pending', title: '手写标题' }]
+  })
+
+  assert.equal(result.ok, true)
+  assert.equal(result.script, '/opt/zentao.py')
+  assert.deepEqual(seen, ['/opt/zentao.py'])
+  // A first sync keeps the state the document already carries.
+  assert.equal(result.states['38103'].status, 'pending')
+  // Zentao says the fix is in, so the badge everywhere becomes done.
+  assert.equal(result.states['37019'].status, 'done')
+  const stored = host.data().storage as Record<string, { status: string; title: string }>
+  assert.equal(stored['zentao:38103'].status, 'pending')
+  assert.equal(stored['zentao:38103'].title, '活动缺陷')
+  assert.equal(stored['zentao:37019'].status, 'done')
+  assert.ok(run.posts.some((post) => post.event === 'zentao.updated'))
+  await run.deactivate()
+})
+
+test('a failed Zentao query comes back with the interpreter’s words and writes no state', async () => {
+  worker.setZentaoRunner(async () => ({ ok: false, error: 'python3: cannot open /opt/query.py' }))
+  const host = mockHost({ settings: { zentaoScript: '/opt/query.py' } })
+  const run = await mountWorker(worker, { host })
+
+  const result = await run.request('zentao.sync', {})
+
+  assert.equal(result.ok, false)
+  assert.equal(result.error, 'python3: cannot open /opt/query.py')
+  assert.deepEqual(host.data().storage, {})
+  assert.ok(run.logs.some((line) => line.includes('cannot open')))
+  await run.deactivate()
+})
+
+test('a login page is an error with a hint, not an empty bug list', async () => {
+  worker.setZentaoRunner(async () => ({
+    ok: true,
+    value: { isLoginPage: true, recTotal: 0, bugs: [] },
+    interpreter: 'python3'
+  }))
+  const run = await mountWorker(worker, { host: mockHost({ settings: { zentaoScript: '/opt/query.py' } }) })
+  const result = await run.request('zentao.sync', {})
+  assert.equal(result.ok, false)
+  assert.ok(result.error?.includes('登录页'), result.error)
+  await run.deactivate()
+})
+
+test('zentao.setState writes one entry, answers the table and tells every open editor', async () => {
+  const host = mockHost()
+  const run = await mountWorker(worker, { host })
+
+  const states = await run.request('zentao.setState', { id: 38103, status: 'done', title: '修完' })
+  assert.equal(states['38103'].status, 'done')
+
+  const stored = host.data().storage as Record<string, { status: string; title: string; updatedAt: number }>
+  assert.equal(stored['zentao:38103'].status, 'done')
+  assert.equal(stored['zentao:38103'].title, '修完')
+  assert.ok(stored['zentao:38103'].updatedAt > 0)
+
+  const post = run.posts.find((row) => row.event === 'zentao.updated')
+  assert.deepEqual(post?.payload, { id: 38103, fetchedAt: stored['zentao:38103'].updatedAt })
+  assert.deepEqual(await run.request('zentao.states'), states)
+  await assert.rejects(run.request('zentao.setState', { id: Number.NaN, status: 'todo' }), /id and status/)
+  await run.deactivate()
+})
+
 test('parseEnvelope reads the CLI envelope and ignores a banner before it', () => {
   assert.deepEqual(parseEnvelope<{ a: number }>('{"ok":true,"result":{"a":1}}'), { ok: true, value: { a: 1 } })
   assert.deepEqual(parseEnvelope('warning: hi\n{"ok":true,"result":[1,2]}'), { ok: true, value: [1, 2] })

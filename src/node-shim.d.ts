@@ -32,6 +32,12 @@ declare module 'node:path' {
   }
   /** Windows path rules, usable on any host so resolution is testable off Windows. */
   export const win32: PathApi
+  /** POSIX path rules, usable on any host so resolution is testable off POSIX. */
+  export const posix: PathApi
+}
+
+declare module 'node:os' {
+  export function homedir(): string
 }
 
 declare const process: {

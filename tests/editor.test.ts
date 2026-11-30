@@ -73,11 +73,24 @@ type Mounted = {
   detailRequests: number[]
   /** The detail answer the fake worker gives; tests may replace it. */
   setDetail(detail: unknown): void
+  /** `zentao.setState` calls the view made, in order. */
+  zentaoSets: { id: number; status: string }[]
+  /** The answer `zentao.sync` gives; tests may replace it. */
+  setZentaoSync(result: unknown): void
+  /** Replaces the table `zentao.states` answers, then fires the worker's update event. */
+  setZentaoStates(states: Record<string, unknown>): void
+  emitZentaoUpdated(): Promise<void>
   unmount(): void
 }
 
 async function mountEditor(
-  overrides: { text?: string; readOnly?: boolean; snapshot?: BotsSnapshot } = {}
+  overrides: {
+    text?: string
+    readOnly?: boolean
+    snapshot?: BotsSnapshot
+    zentaoStates?: Record<string, unknown>
+    zentaoSync?: unknown
+  } = {}
 ): Promise<Mounted> {
   const dom = installDom()
   const host = mockEditorHost({ text: overrides.text ?? SAMPLE }, { readOnly: overrides.readOnly })
@@ -88,9 +101,16 @@ async function mountEditor(
   const real = host.orca as unknown as { plugin: unknown; storage: unknown; document: unknown }
   const comments: string[] = []
   const detailRequests: number[] = []
+  const zentaoSets: { id: number; status: string }[] = []
   let detailAnswer: unknown = null
+  let zentaoSyncAnswer: unknown = overrides.zentaoSync ?? null
+  let zentaoStatesAnswer: Record<string, unknown> = overrides.zentaoStates ?? {}
+  const pluginHandlers = new Map<string, ((payload: unknown) => void)[]>()
   const bridge = {
-    async request(name: string, input: { botName?: string; title?: string; number?: number; text?: string }) {
+    async request(
+      name: string,
+      input: { botName?: string; title?: string; number?: number; text?: string; id?: number; status?: string }
+    ) {
       if (name === 'bots.snapshot') return overrides.snapshot ?? snapshot()
       if (name === 'task.assign') {
         presses.push({ botName: input.botName ?? '', title: input.title ?? '' })
@@ -104,9 +124,25 @@ async function mountEditor(
         comments.push(input.text ?? '')
         return { ok: true, botName: input.botName, number: input.number, at: 1, detail: detailAnswer }
       }
+      if (name === 'zentao.states') return zentaoStatesAnswer
+      if (name === 'zentao.sync') return zentaoSyncAnswer
+      if (name === 'zentao.setState') {
+        const id = Number(input.id)
+        zentaoSets.push({ id, status: input.status ?? '' })
+        zentaoStatesAnswer = {
+          ...zentaoStatesAnswer,
+          [String(id)]: { status: input.status, title: input.title ?? '', updatedAt: 1 }
+        }
+        return zentaoStatesAnswer
+      }
       throw Object.assign(new Error(`no handler ${name}`), { code: 'unknown_method' })
     },
-    on: () => ({ dispose() {} })
+    on(name: string, handler: (payload: unknown) => void) {
+      const list = pluginHandlers.get(name) ?? []
+      list.push(handler)
+      pluginHandlers.set(name, list)
+      return { dispose() {} }
+    }
   }
   const storage = {
     async get() {
@@ -146,8 +182,19 @@ async function mountEditor(
     opened,
     comments,
     detailRequests,
+    zentaoSets,
     setDetail(detail: unknown) {
       detailAnswer = detail
+    },
+    setZentaoSync(result: unknown) {
+      zentaoSyncAnswer = result
+    },
+    setZentaoStates(states: Record<string, unknown>) {
+      zentaoStatesAnswer = states
+    },
+    async emitZentaoUpdated() {
+      for (const handler of pluginHandlers.get('zentao.updated') ?? []) handler({ fetchedAt: Date.now() })
+      await new Promise((resolve) => setTimeout(resolve, 20))
     },
     unmount() {
       handle.dispose()
@@ -379,7 +426,7 @@ test('the toolbar names the file and offers the four actions', async () => {
   const labels = view.files.body
     .querySelectorAll('.toolbar-actions button')
     .map((button) => button.textContent)
-  assert.deepEqual(labels, ['可交互 MD 视图', '纯文本源码', '↻ 同步 Bot', '导入进行中'])
+  assert.deepEqual(labels, ['可交互 MD 视图', '纯文本源码', '↻ 同步 Bot', '导入进行中', '同步禅道'])
   view.unmount()
 })
 
@@ -568,6 +615,107 @@ test('a safe link opens externally and does not open the panel', async () => {
 test('setting a task done from the file sorts it below the active ones', async () => {
   const view = await mountEditor({ text: '- [todo] 甲\n- [todo] 乙\n- [todo] 丙' })
   assert.deepEqual(titles(view), ['丙', '乙', '甲'], 'newest active first')
+  view.unmount()
+})
+
+/* -------------------------------- Zentao -------------------------------- */
+
+test('a ZT line draws the table’s badge in every file and never rewrites its text', async () => {
+  const text = '- [pending] @Alex 甲 ZT-7\n- [todo] 乙'
+  const view = await mountEditor({
+    text,
+    zentaoStates: { '7': { status: 'done', title: '甲', updatedAt: 1 } }
+  })
+
+  const ztRow = clickable(rows(view.files).find((row) => (row.textContent ?? '').includes('ZT-7')) ?? null)
+  assert.equal(ztRow.dataset.state, 'done')
+  assert.equal(ztRow.querySelector('.badge')?.textContent, '[done]')
+  assert.ok(ztRow.classList.contains('finished'), 'a done table entry sorts into the finished run')
+  assert.equal(ztRow.querySelector('.ref.zt')?.textContent, 'ZT-7')
+
+  // Another editor changed the same bug: the broadcast repaints this file too, text untouched.
+  view.setZentaoStates({ '7': { status: 'todo', title: '甲', updatedAt: 2 } })
+  await view.emitZentaoUpdated()
+  const redrawn = clickable(rows(view.files).find((row) => (row.textContent ?? '').includes('ZT-7')) ?? null)
+  assert.equal(redrawn.dataset.state, 'todo')
+  assert.equal(redrawn.querySelector('.badge')?.textContent, '[todo]')
+  assert.equal(view.saved(), text)
+  view.unmount()
+})
+
+test('clicking a ZT badge cycles from the table state and records it for every file', async () => {
+  const view = await mountEditor({ text: '- [pending] @Alex 甲 ZT-7' })
+  const row = clickable(rows(view.files)[0])
+  assert.equal(row.querySelector('.badge')?.textContent, '[pending]')
+
+  clickable(row.querySelector('.badge')).fire('click')
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  await save(view.host)
+
+  assert.deepEqual(view.zentaoSets, [{ id: 7, status: 'done' }])
+  assert.equal(view.saved(), '- [done] @Alex 甲 ZT-7')
+  view.unmount()
+})
+
+test('同步禅道 merges titles, done states and new bugs into the current file', async () => {
+  const view = await mountEditor({
+    text: '# 清单\n- [todo] 旧标题 ZT-1\n- [pending] @Alex 人工状态 ZT-2',
+    zentaoSync: {
+      ok: true,
+      script: '/opt/zentao.py',
+      bugs: [
+        { id: 1, title: '新标题', status: 'active' },
+        { id: 2, title: '人工状态', status: 'resolved' },
+        { id: 3, title: '新缺陷', status: 'active' }
+      ],
+      states: {
+        '1': { status: 'todo', title: '新标题', updatedAt: 1 },
+        '2': { status: 'done', title: '人工状态', updatedAt: 1 },
+        '3': { status: 'todo', title: '新缺陷', updatedAt: 1 }
+      },
+      fetchedAt: 1
+    }
+  })
+  const syncButton = clickable(
+    view.files.body.querySelectorAll('.toolbar-actions button').find((b) => b.textContent === '同步禅道') ?? null
+  )
+  syncButton.fire('click')
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  await save(view.host)
+
+  assert.equal(
+    view.saved(),
+    ['# 清单', '- [todo] 新标题 ZT-1', '- [done] @Alex 人工状态 ZT-2', '- [todo] 新缺陷 ZT-3'].join('\n')
+  )
+  view.unmount()
+})
+
+test('a failed Zentao sync lands in the red diagnostics bar with the script’s words', async () => {
+  const source = '- [todo] 甲 ZT-1'
+  const view = await mountEditor({
+    text: source,
+    zentaoSync: {
+      ok: false,
+      script: '/opt/zentao.py',
+      error: 'python3: cannot open /opt/zentao.py',
+      bugs: [],
+      states: {},
+      fetchedAt: 1
+    }
+  })
+  const syncButton = clickable(
+    view.files.body.querySelectorAll('.toolbar-actions button').find((b) => b.textContent === '同步禅道') ?? null
+  )
+  syncButton.fire('click')
+  await new Promise((resolve) => setTimeout(resolve, 30))
+
+  const bar = diagnosticsBar(view)
+  const errors = bar.querySelectorAll('.diag-error.fatal')
+  assert.equal(errors.length, 1)
+  assert.ok(text(errors[0]).includes('禅道脚本 失败'), text(errors[0]))
+  assert.ok(text(errors[0]).includes('cannot open /opt/zentao.py'), text(errors[0]))
+  assert.ok(text(bar.querySelector('.zentao-row')).includes('/opt/zentao.py'))
+  assert.equal(view.saved(), source)
   view.unmount()
 })
 

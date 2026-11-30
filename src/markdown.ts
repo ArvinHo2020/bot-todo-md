@@ -20,6 +20,10 @@ export type ParsedTask = {
   bot: string | null
   title: string
   item: number | null
+  /** The Zentao bug number of a trailing `ZT-123`, or null. */
+  zentao: number | null
+  /** The separator exactly as written before `ZT-123` (`" · "`, `" "`), so a rewrite keeps it. */
+  zentaoSep: string
   /** Trailing whitespace. */
   tail: string
 }
@@ -28,6 +32,12 @@ export type TodoLine = { raw: string; task: ParsedTask | null }
 export type TodoDoc = { lines: TodoLine[] }
 
 const TASK_RE = /^([ \t]*(?:[-*+]|\d+[.)])[ \t]+)\[([A-Za-z_-]+)\](?=[ \t]|$)([\s\S]*)$/
+
+/**
+ * A trailing Zentao reference: `ZT-38103`, or `· ZT-38103` after a hand-written separator.
+ * Case-insensitive in the source, canonical `ZT-<number>` on the way out.
+ */
+const ZENTAO_RE = /(^|[ \t]+(?:·[ \t]*)?)([Zz][Tt]-(\d+))$/
 
 const STATE_ALIASES: Record<string, TaskState> = {
   todo: 'todo',
@@ -41,11 +51,18 @@ const STATE_ALIASES: Record<string, TaskState> = {
 export const STATE_TOKEN: Record<TaskState, string> = { todo: 'todo', pending: 'pending', done: 'done' }
 
 /** Markdown that a new task line is made of. */
-export function taskLine(title: string, state: TaskState = 'todo', bot?: string | null, item?: number | null): string {
+export function taskLine(
+  title: string,
+  state: TaskState = 'todo',
+  bot?: string | null,
+  item?: number | null,
+  zentao?: number | null
+): string {
   const head = `- [${STATE_TOKEN[state]}]`
   const who = bot ? ` @${bot}` : ''
   const num = item === null || item === undefined ? '' : ` #${item}`
-  return `${head}${who} ${title.trim()}${num}`
+  const bug = zentao === null || zentao === undefined ? '' : ` ZT-${zentao}`
+  return `${head}${who} ${title.trim()}${num}${bug}`
 }
 
 /** Splits one line into its fields; `botNames` lets a bot name with spaces (`close ai`) parse. */
@@ -81,6 +98,16 @@ export function parseTaskLine(raw: string, botNames: readonly string[] = []): Pa
     }
   }
 
+  // The Zentao reference sits at the very end, after the title and any `#item`.
+  let zentao: number | null = null
+  let zentaoSep = ''
+  const zentaoMatch = ZENTAO_RE.exec(remainder)
+  if (zentaoMatch) {
+    zentao = Number(zentaoMatch[3])
+    zentaoSep = zentaoMatch[1]
+    remainder = remainder.slice(0, zentaoMatch.index)
+  }
+
   let item: number | null = null
   const itemMatch = /(?:^|[ \t])#(\d+)$/.exec(remainder)
   if (itemMatch) {
@@ -88,10 +115,10 @@ export function parseTaskLine(raw: string, botNames: readonly string[] = []): Pa
     remainder = remainder.slice(0, itemMatch.index).replace(/[ \t]+$/, '')
   }
 
-  return { prefix, state, stateToken, gap: gap || ' ', bot, title: remainder.trim(), item, tail }
+  return { prefix, state, stateToken, gap: gap || ' ', bot, title: remainder.trim(), item, zentao, zentaoSep, tail }
 }
 
-/** Writes a task back out, canonicalizing only the state token. */
+/** Writes a task back out, canonicalizing only the state token and `ZT-` spelling. */
 export function renderTask(task: ParsedTask): string {
   const body: string[] = []
   if (task.bot) body.push(`@${task.bot}`)
@@ -99,6 +126,11 @@ export function renderTask(task: ParsedTask): string {
   if (task.item !== null) body.push(`#${task.item}`)
   let out = `${task.prefix}[${STATE_TOKEN[task.state]}]`
   if (body.length > 0) out += `${task.gap || ' '}${body.join(' ')}`
+  if (typeof task.zentao === 'number') {
+    // A line that starts with the bug number keeps the single space after `]`.
+    const sep = body.length > 0 ? task.zentaoSep || ' ' : task.gap || ' '
+    out += `${sep}ZT-${task.zentao}`
+  }
   return out + task.tail
 }
 
@@ -142,7 +174,7 @@ export function removeLine(doc: TodoDoc, index: number): TodoDoc {
 export function updateTask(
   doc: TodoDoc,
   index: number,
-  patch: Partial<Pick<ParsedTask, 'state' | 'bot' | 'title' | 'item'>>
+  patch: Partial<Pick<ParsedTask, 'state' | 'bot' | 'title' | 'item' | 'zentao'>>
 ): TodoDoc {
   const line = doc.lines[index]
   if (!line?.task) return doc
@@ -393,6 +425,91 @@ export function linkAssignedItems(
 
 export function normalizeTitle(title: string): string {
   return title.trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+/* ------------------------------- Zentao bugs ------------------------------- */
+
+/** One bug as the Zentao query script reports it. */
+export type ZentaoBug = { id: number; title: string; status: string }
+
+export type ZentaoMergeResult = {
+  doc: TodoDoc
+  /** Lines whose title text or state marker changed. */
+  updated: number
+  /** New `[todo]` lines appended for bug numbers the document did not list. */
+  added: number
+  /** Lines flipped to `[done]` because Zentao already resolved or closed the bug. */
+  markedDone: number
+}
+
+/** A one-line title: every whitespace run folded, never longer than 100 characters. */
+export function normalizeZentaoTitle(title: string): string {
+  const clean = String(title ?? '').replace(/\s+/g, ' ').trim()
+  return [...clean].slice(0, 100).join('')
+}
+
+/** Zentao statuses that mean the fix is in: the line should read `[done]`. */
+export function isZentaoDoneStatus(status: string): boolean {
+  const value = status.trim().toLowerCase()
+  return value === 'resolved' || value === 'closed'
+}
+
+/** Zentao statuses that are out of the "assigned to me, not closed" query. */
+export function isZentaoClosedStatus(status: string): boolean {
+  return status.trim().toLowerCase() === 'closed'
+}
+
+/**
+ * Merges a Zentao query into the document by bug number:
+ *
+ * - a line already carrying `ZT-<id>` gets the bug's current title, and reads `[done]` when Zentao
+ *   resolved or closed it; every other state marker is the person's and stays untouched;
+ * - `@Bot`, `#item`, the separator before `ZT-` and the trailing whitespace all survive the rewrite;
+ * - an id the document does not list is appended as `- [todo] <title> ZT-<id>`, once;
+ * - closed bugs are never appended, and duplicate ids in the query are ignored after the first.
+ */
+export function mergeZentaoBugs(doc: TodoDoc, bugs: readonly ZentaoBug[]): ZentaoMergeResult {
+  const byId = new Map<number, ZentaoBug>()
+  for (const bug of bugs) {
+    if (!Number.isFinite(bug.id) || byId.has(bug.id)) continue
+    byId.set(Math.trunc(bug.id), bug)
+  }
+
+  let next = doc
+  let updated = 0
+  let markedDone = 0
+  const known = new Set<number>()
+
+  for (const { index, task } of findTasks(doc)) {
+    if (task.zentao === null) continue
+    known.add(task.zentao)
+    const bug = byId.get(task.zentao)
+    if (!bug) continue
+    const current = next.lines[index]?.task
+    if (!current) continue
+    const title = normalizeZentaoTitle(bug.title)
+    const state = isZentaoDoneStatus(bug.status) ? 'done' : current.state
+    if (title === current.title && state === current.state) continue
+    if (state === 'done' && current.state !== 'done') markedDone++
+    updated++
+    next = updateTask(next, index, { title, state })
+  }
+
+  const fresh: ZentaoBug[] = []
+  for (const bug of byId.values()) {
+    if (known.has(bug.id)) continue
+    known.add(bug.id)
+    if (isZentaoClosedStatus(bug.status)) continue
+    fresh.push(bug)
+  }
+  if (fresh.length === 0) return { doc: next, updated, added: 0, markedDone }
+
+  const lines = next.lines.slice()
+  const inserted = fresh.map((bug) =>
+    parseLine(taskLine(normalizeZentaoTitle(bug.title), 'todo', null, null, bug.id))
+  )
+  lines.splice(appendIndex(lines), 0, ...inserted)
+  return { doc: { lines }, updated, added: inserted.length, markedDone }
 }
 
 /** A markdown-escaped one-line summary, for rendering a task in the UI. */

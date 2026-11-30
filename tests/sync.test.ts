@@ -36,6 +36,16 @@ test('a local append and an outside append keep both, outside first', () => {
   assert.equal(mergeText(base, outside, mine), 'a\ntheirs\nmine')
 })
 
+test('a ZT-bound line survives a merge like any other line', () => {
+  const base = ['- [pending] @Alex 甲 #39 · ZT-38103', '- [todo] 乙'].join('\n')
+  const mine = ['- [done] @Alex 甲 #39 · ZT-38103', '- [todo] 乙'].join('\n')
+  const outside = ['- [pending] @Alex 甲 #39 · ZT-38103', '- [todo] 乙（外部改）'].join('\n')
+  assert.equal(
+    mergeText(base, outside, mine),
+    ['- [done] @Alex 甲 #39 · ZT-38103', '- [todo] 乙（外部改）'].join('\n')
+  )
+})
+
 test('diffHunks names the changed base range', () => {
   assert.deepEqual(diffHunks(['a', 'b', 'c'], ['a', 'B', 'c']), [{ start: 1, end: 2, lines: ['B'] }])
   assert.deepEqual(diffHunks(['a'], ['a', 'b']), [{ start: 1, end: 1, lines: ['b'] }])

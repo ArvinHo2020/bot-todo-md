@@ -20,6 +20,21 @@ import type {
 } from './bots'
 import { ASSIGNMENTS_KEY, SNAPSHOT_KEY, itemsKey } from './bots'
 import { readBots, readRows, runCli, type CliResult, type RunOptions } from './cli'
+import { isZentaoDoneStatus, type TaskState } from './markdown'
+import {
+  ZENTAO_KEY_PREFIX,
+  missingZentaoScriptError,
+  resolveZentaoScript,
+  runZentaoQuery,
+  zentaoKey,
+  type ZentaoBug,
+  type ZentaoLineState,
+  type ZentaoQueryResult,
+  type ZentaoRunOptions,
+  type ZentaoStateEntry,
+  type ZentaoStates,
+  type ZentaoSyncResult
+} from './zentao'
 
 /** How long a cached snapshot answers without asking the CLI again. */
 const SNAPSHOT_TTL_MS = 15_000
@@ -38,6 +53,16 @@ let cliRunner: CliRunner = (options) => runCli(options)
 /** Replaces how the worker reaches the CLI. Only `orca plugin test` calls this. */
 export function setCliRunner(runner: CliRunner): void {
   cliRunner = runner
+}
+
+/** The Zentao query call this worker makes; tests swap it through `setZentaoRunner`. */
+export type ZentaoRunner = (options: ZentaoRunOptions) => Promise<ZentaoQueryResult>
+
+let zentaoRunner: ZentaoRunner = (options) => runZentaoQuery(options)
+
+/** Replaces how the worker runs the Zentao script. Only `orca plugin test` calls this. */
+export function setZentaoRunner(runner: ZentaoRunner): void {
+  zentaoRunner = runner
 }
 
 /** Drops `undefined` fields: storage and the panel bridge accept JSON only. */
@@ -136,10 +161,11 @@ function compact<T>(rows: (T | null)[]): T[] {
 
 export async function readCliSettings(
   orca: OrcaWorkerApi
-): Promise<{ cliPath: string; maxBots: number; environment: string }> {
+): Promise<{ cliPath: string; maxBots: number; environment: string; zentaoScript: string }> {
   let cliPath = ''
   let maxBots = 20
   let environment = ''
+  let zentaoScript = ''
   try {
     const value = await orca.settings.get('cliPath')
     if (typeof value === 'string') cliPath = value
@@ -158,7 +184,13 @@ export async function readCliSettings(
   } catch {
     /* keep the default */
   }
-  return { cliPath, maxBots, environment }
+  try {
+    const value = await orca.settings.get('zentaoScript')
+    if (typeof value === 'string') zentaoScript = value.trim()
+  } catch {
+    /* keep the default */
+  }
+  return { cliPath, maxBots, environment, zentaoScript }
 }
 
 /** A paired server selector on a bot command; empty means this machine, so no flag is passed. */
@@ -492,11 +524,141 @@ export async function itemComment(orca: OrcaWorkerApi, input: ItemCommentInput):
   return { ok: true, botName, number, at, detail: detail ?? undefined }
 }
 
+/* ------------------------------ Zentao sync ------------------------------ */
+
+const TASK_STATES: readonly TaskState[] = ['todo', 'pending', 'done']
+
+function isTaskState(value: unknown): value is TaskState {
+  return typeof value === 'string' && (TASK_STATES as readonly string[]).includes(value)
+}
+
+function normalizeZentaoState(raw: unknown): ZentaoStateEntry | null {
+  if (!raw || typeof raw !== 'object') return null
+  const row = raw as Record<string, unknown>
+  if (!isTaskState(row.status)) return null
+  return {
+    status: row.status,
+    title: typeof row.title === 'string' ? row.title : '',
+    updatedAt: typeof row.updatedAt === 'number' ? row.updatedAt : 0
+  }
+}
+
+/** Every `zentao:<id>` entry, keyed by the bug number as a string. */
+export async function readZentaoStates(orca: OrcaWorkerApi): Promise<ZentaoStates> {
+  const keys = await orca.storage.keys().catch(() => [] as string[])
+  const states: ZentaoStates = {}
+  for (const key of keys) {
+    if (!key.startsWith(ZENTAO_KEY_PREFIX)) continue
+    const entry = normalizeZentaoState(await orca.storage.get(key).catch(() => null))
+    if (entry) states[key.slice(ZENTAO_KEY_PREFIX.length)] = entry
+  }
+  return states
+}
+
+/**
+ * Records one badge click. Storage is the shared table; the posted event is what makes every other
+ * open editor repaint its `ZT-` lines.
+ */
+export async function setZentaoState(
+  orca: OrcaWorkerApi,
+  input: { id: number; status: TaskState; title?: string }
+): Promise<ZentaoStates> {
+  const id = Number(input?.id)
+  const status = input?.status
+  if (!Number.isFinite(id) || !isTaskState(status)) {
+    throw Object.assign(new Error('id and status are required'), { code: 'invalid_params' })
+  }
+  const entry: ZentaoStateEntry = {
+    status,
+    title: typeof input.title === 'string' ? input.title : '',
+    updatedAt: Date.now()
+  }
+  await orca.storage.set(zentaoKey(Math.trunc(id)), jsonSafe(entry))
+  const states = await readZentaoStates(orca)
+  orca.panels.post('zentao.updated', { id: Math.trunc(id), fetchedAt: entry.updatedAt })
+  return states
+}
+
+/**
+ * Merges a query into the state table. A resolved or closed bug is `done`; any other state stays
+ * whatever the person set — the document's own lines seed a first entry, so a hand-set `[pending]`
+ * is never reset to `[todo]` by the first sync.
+ */
+async function storeZentaoStates(
+  orca: OrcaWorkerApi,
+  bugs: readonly ZentaoBug[],
+  lines: readonly ZentaoLineState[],
+  at: number
+): Promise<ZentaoStates> {
+  const states = await readZentaoStates(orca)
+  const fromLines = new Map<number, TaskState>()
+  for (const line of lines) {
+    const id = Number(line?.id)
+    if (Number.isFinite(id) && isTaskState(line.status)) fromLines.set(Math.trunc(id), line.status)
+  }
+  for (const bug of bugs) {
+    const previous = states[String(bug.id)]
+    const status: TaskState = isZentaoDoneStatus(bug.status)
+      ? 'done'
+      : previous?.status ?? fromLines.get(bug.id) ?? 'todo'
+    const next: ZentaoStateEntry = { status, title: bug.title, updatedAt: at }
+    if (previous && previous.status === next.status && previous.title === next.title) continue
+    await orca.storage.set(zentaoKey(bug.id), jsonSafe(next))
+    states[String(bug.id)] = next
+  }
+  return states
+}
+
+/**
+ * Runs `get_zentao_assigned_bugs.py` (read-only) and refreshes the shared state table. Nothing is
+ * ever sent back to Zentao, and no credential passes through this worker: the script carries its
+ * own machine-local defaults.
+ */
+export async function syncZentao(
+  orca: OrcaWorkerApi,
+  input: { lines?: ZentaoLineState[] } | undefined
+): Promise<ZentaoSyncResult> {
+  const at = Date.now()
+  const { zentaoScript } = await readCliSettings(orca)
+  const script = resolveZentaoScript(zentaoScript)
+  if (!script) {
+    const error = missingZentaoScriptError()
+    orca.log(error)
+    return { ok: false, script: '', error, bugs: [], states: await readZentaoStates(orca), fetchedAt: at }
+  }
+
+  let result: ZentaoQueryResult
+  try {
+    result = await zentaoRunner({ script, timeoutMs: 60_000 })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    orca.log(`zentao query failed: ${message}`)
+    return { ok: false, script, error: message, bugs: [], states: await readZentaoStates(orca), fetchedAt: at }
+  }
+  if (!result.ok) {
+    orca.log(`zentao query failed: ${result.error}`)
+    return { ok: false, script, error: result.error, bugs: [], states: await readZentaoStates(orca), fetchedAt: at }
+  }
+  if (result.value.isLoginPage) {
+    const error = '禅道返回了登录页：脚本本机默认凭据失效或账号无权限。'
+    orca.log(error)
+    return { ok: false, script, error, bugs: [], states: await readZentaoStates(orca), fetchedAt: at }
+  }
+
+  const bugs = result.value.bugs
+  const nextStates = await storeZentaoStates(orca, bugs, input?.lines ?? [], at)
+  orca.panels.post('zentao.updated', { fetchedAt: at })
+  return { ok: true, script, bugs, states: nextStates, fetchedAt: at, recTotal: result.value.recTotal }
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('bots.snapshot', async (input) => snapshot(orca, input))
   orca.panels.handle('task.assign', async (input) => assign(orca, input))
   orca.panels.handle('item.detail', async (input) => itemDetail(orca, input))
   orca.panels.handle('item.comment', async (input) => itemComment(orca, input))
+  orca.panels.handle('zentao.sync', async (input) => syncZentao(orca, input))
+  orca.panels.handle('zentao.states', async () => readZentaoStates(orca))
+  orca.panels.handle('zentao.setState', async (input) => setZentaoState(orca, input))
 
   // Any agent movement is a hint that a bot's items changed: refresh and tell open editors.
   orca.events.on('agent.status.changed', () => {

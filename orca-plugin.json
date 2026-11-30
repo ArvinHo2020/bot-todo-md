@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "bot-todo-md",
   "name": "Bot Todo Markdown",
-  "version": "0.1.1",
-  "description": "An inline, interactive editor for .todo.md files: click status badges, assign tasks to a bot's Home Chat, and see each bot's live item status under the task — while the file on disk stays clean Markdown.",
+  "version": "0.2.0",
+  "description": "An inline, interactive editor for .todo.md files: click status badges, assign tasks to a bot's Home Chat, sync read-only Zentao bugs by ZT-number, and see each bot's live item status under the task — while the file on disk stays clean Markdown.",
   "license": "MIT",
   "repository": "https://github.com/ArvinHo2020/bot-todo-md",
   "engines": {
@@ -58,6 +58,13 @@
         "key": "environment",
         "title": "Orca environment",
         "description": "The paired Orca server to read bots, items and work from: a name or id from `orca environment list`. Leave empty to use this machine's own Orca. A remote client must set this to see the host's real items and work; `orca bot list` on its own only reads the local roster.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "zentaoScript",
+        "title": "Zentao query script",
+        "description": "Absolute path to get_zentao_assigned_bugs.py. Leave empty to probe ~/.codex/skills/zentao-bug-query/scripts/, then ~/.claude/skills/zentao-bug-query/scripts/, then (Windows) %USERPROFILE%\\.codex\\skills\\zentao-bug-query\\scripts\\. The plugin runs it read-only with python3 (python, then py -3, on Windows) and never stores or passes Zentao credentials; the script keeps its own machine-local defaults.",
         "type": "string",
         "default": ""
       }
