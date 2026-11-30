@@ -50,7 +50,8 @@ rewritten. Bot names may contain spaces (`@close ai`).
 orca-plugin.json        manifest (trusted-worker, .todo.md editor, newFiles, agent.status.changed)
 src/markdown.ts         pure parse / mutate / serialize for the todo format
 src/bots.ts             snapshot and assignment types, bot-name matching
-src/cli.ts              the only code that runs `orca`, via execFile with an argv array
+src/cli.ts              the only code that runs `orca`: per-OS resolution, execFile argv arrays,
+                        and cmd.exe quoting on Windows
 src/worker.ts           panel handlers: bots.snapshot, task.assign; storage cache; agent events
 src/editor/entry.ts     the editor entry Orca loads
 src/editor/main.ts      the view (DOM, strips, quick-add row, both modes)
@@ -76,7 +77,7 @@ npm run typecheck   # needs tsc on PATH; the folder ships no node_modules
 tests drive, for looking at the view in a browser without loading the plugin. For the real editor,
 `orca plugin shot . --editor tasks.todo.md` saves a PNG of it.
 
-## Load it
+## Load it locally
 
 The plugin runs code and reads agent status, so Orca asks for approval first:
 
@@ -85,3 +86,45 @@ orca plugin dev watch .        # prints the access and an --approve fingerprint
 orca plugin dev watch . --approve <fingerprint>
 orca plugin open local.bot-todo-md --editor tasks.todo.md
 ```
+
+`dev watch` registers this folder on this Orca host only. It is not part of the repository, and it
+does not follow the checkout to another machine or a remote Orca host.
+
+## Install on another machine or a remote Orca host
+
+The plugin is installed per Orca host: each machine, remote host or isolated environment needs its
+own install and its own approval. Nothing syncs between them, and a plugin installed on one host
+does not appear on another.
+
+On every host that should have it:
+
+```sh
+orca plugin install ArvinHo2020/bot-todo-md         # latest main
+orca plugin install ArvinHo2020/bot-todo-md@v0.1.0  # pinned release
+```
+
+Orca prints the access the plugin asks for and an approval fingerprint; approve that fingerprint.
+The plugin then edits `.todo.md` files on that host, reading bots through that host's Orca CLI.
+
+### When the CLI is not found (Windows in particular)
+
+The plugin resolves the Orca CLI in this order:
+
+1. the plugin setting **orca executable** (`cliPath`);
+2. `ORCA_CLI_COMMAND`;
+3. this OS's Orca install: `/Applications/Orca.app/Contents/Resources/bin/orca` on macOS,
+   `%LOCALAPPDATA%\Programs\Orca\resources\bin\orca.exe` (then `orca.cmd`) on Windows, and
+   `orca-ide` / `orca` on Linux;
+4. `orca` / `orca.exe` / `orca.cmd` / `orca-ide` on `PATH`.
+
+If the status area reports that the orca CLI was not found, set **orca executable** to this machine's
+launcher and reopen the file. On Windows that is usually:
+
+```
+C:\Users\<you>\AppData\Local\Programs\Orca\resources\bin\orca.exe
+```
+
+Use `orca.exe` rather than `orca.cmd` when both exist: Orca's `orca.cmd` refuses
+`orchestration send`/`reply`, which the editor uses to assign a task to a bot. The plugin tries
+`orca.exe` first for that reason, and only routes a `.cmd`/`.bat` launcher through
+`cmd.exe /d /s /c` when that is the only option.

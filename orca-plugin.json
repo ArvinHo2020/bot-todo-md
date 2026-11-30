@@ -5,6 +5,7 @@
   "version": "0.1.0",
   "description": "An inline, interactive editor for .todo.md files: click status badges, assign tasks to a bot's Home Chat, and see each bot's live item status under the task — while the file on disk stays clean Markdown.",
   "license": "MIT",
+  "repository": "https://github.com/ArvinHo2020/bot-todo-md",
   "engines": {
     "orca": ">=1.4.246"
   },
@@ -40,7 +41,7 @@
       {
         "key": "cliPath",
         "title": "orca executable",
-        "description": "Optional absolute path to the orca CLI. Leave empty to use ORCA_CLI_COMMAND, then the Orca app bundle, then `orca` on PATH.",
+        "description": "Optional absolute path to this machine's orca CLI. Leave empty to use ORCA_CLI_COMMAND, then the Orca install for this OS, then orca/orca.exe/orca.cmd/orca-ide on PATH. On Windows, point it at resources\\bin\\orca.exe when the status area says the CLI was not found.",
         "type": "string",
         "default": ""
       },
