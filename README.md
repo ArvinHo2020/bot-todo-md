@@ -72,12 +72,9 @@ orca plugin inspect . --json
 npm run typecheck   # needs tsc on PATH; the folder ships no node_modules
 ```
 
-Screenshots: `.preview-orca-live.png` (the real editor in Orca, dark), `.preview-dark.png` and
-`.preview-light.png` (standalone renders of the same DOM), and `.preview-detail-panel.png` (the
-detail panel, standalone render — `plugin shot --act` needs the Orca window hidden).
-
-`tests/preview/render.test.ts` also writes `.orca/preview/{light,dark,source}.html` — the exact DOM
-the tests drive, for looking at the view in a browser without loading the plugin.
+`tests/preview/render.test.ts` writes `.orca/preview/{light,dark,source}.html` — the exact DOM the
+tests drive, for looking at the view in a browser without loading the plugin. For the real editor,
+`orca plugin shot . --editor tasks.todo.md` saves a PNG of it.
 
 ## Load it
 
