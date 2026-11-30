@@ -1,0 +1,17 @@
+{
+  "extends": "./.orca/types/tsconfig.json",
+  "compilerOptions": {
+    "types": [
+      "orca",
+      "orca-host",
+      "orca-frame",
+      "orca-worker",
+      "orca-services",
+      "orca-testing"
+    ]
+  },
+  "include": [
+    "src",
+    "tests"
+  ]
+}

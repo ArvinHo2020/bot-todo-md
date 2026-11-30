@@ -1,0 +1,72 @@
+{
+  "manifestVersion": 2,
+  "id": "bot-todo-md",
+  "name": "Bot Todo Markdown",
+  "version": "0.1.0",
+  "description": "An inline, interactive editor for .todo.md files: click status badges, assign tasks to a bot's Home Chat, and see each bot's live item status under the task — while the file on disk stays clean Markdown.",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.246"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "customEditors": [
+      {
+        "id": "todo-md",
+        "title": "Todo",
+        "extensions": [
+          ".todo.md"
+        ],
+        "priority": "default",
+        "entry": "src/editor/entry.ts"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "new-todo-md",
+        "title": "Bot todo list (.todo.md)",
+        "extension": ".todo.md",
+        "template": "templates/blank.todo.md"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "cliPath",
+        "title": "orca executable",
+        "description": "Optional absolute path to the orca CLI. Leave empty to use ORCA_CLI_COMMAND, then the Orca app bundle, then `orca` on PATH.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "maxBots",
+        "title": "Bots to inspect",
+        "description": "How many bots a snapshot fetches items and work for.",
+        "type": "integer",
+        "default": 20,
+        "minimum": 1,
+        "maximum": 100
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "agent:read"
+    }
+  ]
+}
