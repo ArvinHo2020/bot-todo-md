@@ -49,6 +49,12 @@ function defaultReply(options: RunOptions): Reply {
     const bot = args[args.indexOf('--bot') + 1]
     return WORK[bot] ? { ok: true, result: WORK[bot] } : { ok: false, error: `no bot ${bot}` }
   }
+  if (args[0] === 'bot' && args[1] === 'item' && (args[2] === 'show' || args[2] === 'comment')) {
+    return {
+      ok: true,
+      result: { item: { uid: 'a1', number: 1, title: '进行中', status: 'in_progress', updatedAt: 11 }, events: [] }
+    }
+  }
   if (args[0] === 'orchestration' && args[1] === 'send') {
     return { ok: true, result: { messageId: 'm-1', taskId: 't-1' } }
   }
@@ -139,7 +145,7 @@ test('a failing bot list surfaces the CLI message and stores nothing', async () 
   const run = await mountWorker(worker)
   const result = await run.request('bots.snapshot', { force: true })
   assert.deepEqual(result.bots, [])
-  assert.equal(result.errorsByBot[''].message, 'There is no bot named nope')
+  assert.deepEqual(result.errorsByBot[''], [{ command: 'bot list', message: 'There is no bot named nope' }])
   assert.deepEqual(host.data().storage, {})
   assert.ok(run.logs.some((line) => line.includes('There is no bot named nope')))
   await run.deactivate()
@@ -156,8 +162,59 @@ test('one bot failing does not sink the snapshot', async () => {
   const result = await run.request('bots.snapshot', { force: true })
   assert.equal(result.bots.length, 2)
   assert.deepEqual(result.itemsByBot['close ai'], [])
-  assert.equal(result.errorsByBot['close ai'].message, 'items: item list timed out')
+  assert.deepEqual(result.errorsByBot['close ai'], [{ command: 'bot item list', message: 'item list timed out' }])
   assert.equal(result.worksByBot['close ai'].length, 0)
+  await run.deactivate()
+})
+
+test('the environment setting reaches every bot command, and send uses --on', async () => {
+  const seen: RunOptions[] = []
+  worker.setCliRunner(async <T>(options: RunOptions): Promise<CliResult<T>> => {
+    seen.push(options)
+    const reply = defaultReply(options)
+    return reply.ok
+      ? { ok: true, value: reply.result as T, command: 'C:\\Orca\\orca.exe' }
+      : { ok: false, error: reply.error, command: 'C:\\Orca\\orca.exe' }
+  })
+  const host = mockHost({ settings: { environment: ' office-mac ' } })
+  const run = await mountWorker(worker, { host })
+
+  const snapshot = await run.request('bots.snapshot', { force: true })
+  assert.equal(snapshot.environment, 'office-mac', 'the setting is trimmed and reported back')
+  assert.equal(snapshot.cli, 'C:\\Orca\\orca.exe', 'the CLI that answered is reported back')
+  await run.request('item.detail', { botName: 'Alex', number: 1, uid: 'a1' })
+  await run.request('item.comment', { botName: 'Alex', number: 1, uid: 'a1', text: '收到' })
+  const assigned = await run.request('task.assign', { botName: 'Alex', title: '甲', lineText: '- [todo] 甲' })
+  assert.equal(assigned.ok, true)
+
+  const botCalls = seen.filter((call) => call.args[0] === 'bot')
+  // bot list, one item list and one work list per bot, item show, item comment, plus find lookups.
+  assert.ok(botCalls.length >= 6, `saw ${botCalls.length} bot calls`)
+  for (const call of botCalls) {
+    assert.equal(call.args[call.args.indexOf('--environment') + 1], 'office-mac', call.args.join(' '))
+  }
+  const sent = seen.find((call) => call.args[0] === 'orchestration')!
+  assert.equal(sent.args[sent.args.indexOf('--on') + 1], 'office-mac')
+  assert.ok(!sent.args.includes('--environment'), 'send carries --on, never --environment')
+  await run.deactivate()
+})
+
+test('both failed commands of one bot are listed apart, with the command named', async () => {
+  stubCli((options) => {
+    if (options.args[0] === 'bot' && options.args[1] === 'item' && options.args[2] === 'list') {
+      return { ok: false, error: 'items down (exit code 1)' }
+    }
+    if (options.args[0] === 'bot' && options.args[1] === 'work') {
+      return { ok: false, error: 'work down (ETIMEDOUT)' }
+    }
+    return defaultReply(options)
+  })
+  const run = await mountWorker(worker)
+  const result = await run.request('bots.snapshot', { force: true })
+  assert.deepEqual(result.errorsByBot.Alex, [
+    { command: 'bot item list', message: 'items down (exit code 1)' },
+    { command: 'bot work list', message: 'work down (ETIMEDOUT)' }
+  ])
   await run.deactivate()
 })
 
@@ -189,6 +246,7 @@ test('task.assign handoffs to the bot Home Chat with no --chat flag, then record
   assert.equal(sent[sent.indexOf('--type') + 1], 'handoff')
   assert.equal(sent[sent.indexOf('--subject') + 1], '整理发版清单')
   assert.ok(!sent.includes('--chat'), 'a handoff must land in the Home Chat, never a new chat')
+  assert.ok(!sent.includes('--on'), 'a local send names no server')
   assert.ok(sent[sent.indexOf('--body') + 1].includes('Todo file: /work/tasks.todo.md'))
 
   const records = host.data().storage.assignments as { botName: string; title: string; ok: boolean }[]

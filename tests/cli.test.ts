@@ -5,6 +5,7 @@ import {
   buildCmdLine,
   cliInvocation,
   defaultExec,
+  failureText,
   isBatchFile,
   quoteCmdArg,
   resolveCliCandidates,
@@ -123,7 +124,7 @@ test('runCli falls through a missing candidate and uses the next one', async () 
   }
 
   const result = await runCli<{ bots: unknown[] }>({ args: ['bot', 'list', '--json'], env: POSIX_ENV, platform: 'darwin' }, exec)
-  assert.deepEqual(result, { ok: true, value: { bots: [] } })
+  assert.deepEqual(result, { ok: true, value: { bots: [] }, command: 'orca' })
   assert.deepEqual(calls, [BUNDLED, 'orca'])
 })
 
@@ -151,8 +152,23 @@ test('runCli does not fall through once a candidate answers with a CLI error', a
   }
 
   const result = await runCli({ args: ['bot', 'list', '--json'], env: POSIX_ENV, platform: 'darwin' }, exec)
-  assert.deepEqual(result, { ok: false, error: 'no bots' })
+  assert.deepEqual(result, { ok: false, error: 'no bots', command: BUNDLED })
   assert.deepEqual(calls, [BUNDLED])
+})
+
+test('runCli keeps the envelope message and appends the exit code that came with it', async () => {
+  const exec: Exec = (_file, _args, _options, callback) => {
+    callback({ code: 1, message: 'Command failed' }, '{"ok":false,"error":{"message":"no bots"}}', '')
+  }
+  const result = await runCli({ args: ['bot', 'list', '--json'], env: POSIX_ENV, platform: 'darwin' }, exec)
+  assert.deepEqual(result, { ok: false, error: 'no bots (exit code 1)', command: BUNDLED })
+})
+
+test('failureText keeps the CLI words and adds the exit code or signal', () => {
+  assert.equal(failureText('/x/orca', ['bot', 'list'], { code: 3, message: 'Command failed' }, '', ''), 'Command failed (exit code 3)')
+  assert.equal(failureText('/x/orca', ['bot', 'list'], { code: 'ETIMEDOUT', message: 'timed out' }, '', ''), 'timed out (ETIMEDOUT)')
+  assert.equal(failureText('/x/orca', ['bot', 'list'], null, 'boom', ''), 'boom')
+  assert.equal(failureText('/x/orca', ['bot', 'list'], null, '', ''), 'no output from: /x/orca bot list')
 })
 
 test('runCli runs a Windows cliPath .cmd through cmd.exe and keeps the arguments off a shell', async () => {
@@ -168,7 +184,7 @@ test('runCli runs a Windows cliPath .cmd through cmd.exe and keeps the arguments
     exec
   )
 
-  assert.deepEqual(result, { ok: true, value: { bots: [] } })
+  assert.deepEqual(result, { ok: true, value: { bots: [] }, command: cliPath })
   assert.equal(calls.length, 1)
   const seen = calls[0]
   assert.equal(seen.file, 'C:\\Windows\\System32\\cmd.exe')
@@ -187,6 +203,6 @@ test('runCli passes a Windows .exe straight to execFile without a shell', async 
 
   const cliPath = 'C:\\tools\\orca.exe'
   const result = await runCli<{ bots: unknown[] }>({ args: ['bot', 'list', '--json'], cliPath, env: {}, platform: 'win32' }, exec)
-  assert.deepEqual(result, { ok: true, value: { bots: [] } })
+  assert.deepEqual(result, { ok: true, value: { bots: [] }, command: cliPath })
   assert.deepEqual(calls, [{ file: cliPath, args: ['bot', 'list', '--json'] }])
 })

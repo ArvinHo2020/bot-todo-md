@@ -28,6 +28,10 @@ clean Markdown.
   whose item went `done` to `[done]`, and link just-assigned lines to their new item number) and
   **导入进行中** (append every open bot task the file does not list yet at the end of the list,
   deduplicated by `@Bot + #item`, with no section heading).
+- **A diagnostics strip** above the tasks: the orca executable that actually answered, the
+  environment it read (「本机」 when none), and — when a command failed — an expandable list naming
+  each bot, the command (`bot list`, `bot item list`, `bot work list`) and the CLI's own error,
+  exit code included.
 - **A new-file entry** that creates an empty `.todo.md` from `templates/blank.todo.md`.
 - **Effects**: an agent status change refreshes the snapshot and pushes `bots.updated` to open
   editors.
@@ -100,7 +104,7 @@ On every host that should have it:
 
 ```sh
 orca plugin install ArvinHo2020/bot-todo-md         # latest main
-orca plugin install ArvinHo2020/bot-todo-md@v0.1.0  # pinned release
+orca plugin install ArvinHo2020/bot-todo-md@v0.1.1  # pinned release
 ```
 
 Orca prints the access the plugin asks for and an approval fingerprint; approve that fingerprint.
@@ -128,3 +132,46 @@ Use `orca.exe` rather than `orca.cmd` when both exist: Orca's `orca.cmd` refuses
 `orchestration send`/`reply`, which the editor uses to assign a task to a bot. The plugin tries
 `orca.exe` first for that reason, and only routes a `.cmd`/`.bat` launcher through
 `cmd.exe /d /s /c` when that is the only option.
+
+## v0.1.1 — reading another Orca host
+
+A **remote client** (for example Orca on Windows paired to a host that runs the bots) can show the
+bot names while every item is missing: rows read `#39 暂未匹配到 Item`, 导入进行中 says there is
+nothing to import, and the status strip's item and work calls fail. `orca bot list` alone reads the
+local roster; the item and work commands need to be pointed at the host that owns the bots.
+
+### Set `environment` on the client
+
+Run this on the client and note the **name or id** of the Orca host that runs the bots:
+
+```sh
+orca environment list
+```
+
+Then set the plugin setting **Orca environment** to that value. When it is non-empty the plugin
+passes:
+
+- `--environment <value>` to `orca bot list`, `bot item list`, `bot work list`, `bot item show`
+  and `bot item comment`;
+- `--on <value>` to `orca orchestration send`, which is what 指派 uses. The CLI rejects
+  `--environment` on `send` from an agent, and a bot on another computer is addressed as
+  `orca orchestration send --on <server> --to bot:<name> ...`.
+
+Leave it empty to keep the local behaviour: no selector is passed and the strip shows 「本机」.
+Worker starts are not routed through this setting.
+
+### Read the diagnostics strip
+
+The strip under the toolbar always shows the executable that answered and the environment in use.
+When something failed it also shows, per bot, exactly which command failed and the CLI's error
+text — including exit codes and signals such as `exit code 1`, `ETIMEDOUT`, or a “not found” error
+listing every path the plugin tried.
+
+- **`bot list 失败`** is drawn first, in red. It means no bot was reachable at all. Set
+  **orca executable** (`cliPath`) to this machine's launcher — on Windows
+  `C:\Users\<you>\AppData\Local\Programs\Orca\resources\bin\orca.exe`. The error text lists what
+  was tried.
+- **One bot's `bot item list` / `bot work list` failed** while the others succeeded: only that bot
+  is affected. A remote client usually sees this when `environment` is empty or names the wrong
+  host.
+- If the list is collapsed, press「N 条 CLI 错误」to expand it again.

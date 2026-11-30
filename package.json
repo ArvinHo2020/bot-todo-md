@@ -1,7 +1,7 @@
 {
   "name": "bot-todo-md",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Orca plugin: an inline, interactive editor for .todo.md files. Scripts here call the orca CLI; no runtime dependencies.",
   "type": "module",
   "scripts": {

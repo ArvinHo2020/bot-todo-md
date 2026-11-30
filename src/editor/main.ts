@@ -64,6 +64,8 @@ type State = {
   reply: string
   /** Whether the finished tasks are expanded. */
   showDone: boolean
+  /** Whether the diagnostics bar's failed-command list is expanded. */
+  showErrors: boolean
   /** The bot picked in the panel's assign control for an unassigned task. */
   panelBot: string
   /** The optional note typed next to that picker. */
@@ -128,6 +130,7 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
     detailError: '',
     reply: '',
     showDone: true,
+    showErrors: true,
     panelBot: '',
     panelNote: ''
   }
@@ -140,6 +143,11 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
   shell.className = 'shell'
   const toolbar = document.createElement('div')
   toolbar.className = 'toolbar'
+  // Which orca CLI answered and which environment it read, plus every failed command: the first
+  // thing to read when a remote client shows bots but no items.
+  const diagnostics = document.createElement('div')
+  diagnostics.className = 'diagnostics'
+  diagnostics.hidden = true
   const workspace = document.createElement('div')
   workspace.className = 'workspace'
   const docArea = document.createElement('div')
@@ -153,7 +161,7 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
   const toast = document.createElement('div')
   toast.className = 'toast'
   workspace.append(docArea, detailPanel)
-  shell.append(toolbar, workspace, footer)
+  shell.append(toolbar, diagnostics, workspace, footer)
   document.head.append(style)
   document.body.append(shell, toast)
 
@@ -352,6 +360,71 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
     if (readOnly) status.append(span('', ' · 只读'))
 
     footer.append(hint, status)
+  }
+
+  /** Every failed command in the snapshot, each with the bot it belongs to ('' = `bot list`). */
+  function errorRows(snapshot: BotsSnapshot): { bot: string; command: string; message: string }[] {
+    return Object.entries(snapshot.errorsByBot).flatMap(([bot, errors]) =>
+      errors.map((error) => ({ bot, command: error.command, message: error.message }))
+    )
+  }
+
+  /**
+   * The quiet strip above the tasks: the CLI that answered, the environment it read, and — when a
+   * command failed — an expandable list of exactly which bot and command, with the CLI's words.
+   */
+  function renderDiagnostics(): void {
+    diagnostics.replaceChildren()
+    const snapshot = state.snapshot
+    if (!snapshot) {
+      diagnostics.hidden = true
+      return
+    }
+    diagnostics.hidden = false
+    const errors = errorRows(snapshot)
+    const listFailed = errors.some((error) => error.bot === '')
+
+    const row = el('div', 'diag-row')
+    row.append(span('diag-label', 'CLI'))
+    const cli = code(snapshot.cli || '未解析到')
+    cli.className = 'diag-cli'
+    cli.title = snapshot.cli || '没有找到可用的 orca CLI；展开错误查看尝试过的路径'
+    row.append(cli, span('diag-sep', '·'), span('diag-label', '环境'))
+    const environment = span('diag-env', snapshot.environment || '本机')
+    environment.title = snapshot.environment
+      ? `所有 Bot 命令都带 --environment ${snapshot.environment}；派发带 --on ${snapshot.environment}`
+      : '不传 --environment，读写这台机器的 Orca'
+    row.append(environment)
+
+    if (errors.length > 0) {
+      const toggle = button(
+        `${state.showErrors ? '▾' : '▸'} ${errors.length} 条 CLI 错误`,
+        listFailed ? 'diag-toggle danger' : 'diag-toggle',
+        () => {
+          state.showErrors = !state.showErrors
+          renderDiagnostics()
+        },
+        state.showErrors ? '收起失败的命令' : '展开失败的 Bot 命令和错误原文'
+      )
+      toggle.setAttribute('aria-expanded', String(state.showErrors))
+      row.append(toggle)
+    }
+    diagnostics.append(row)
+
+    if (errors.length === 0 || !state.showErrors) return
+    const box = el('div', listFailed ? 'diag-errors has-fatal' : 'diag-errors')
+    for (const error of errors) {
+      const line = el('div', error.bot === '' ? 'diag-error fatal' : 'diag-error')
+      const what = error.bot === '' ? `${error.command} 失败` : `@${error.bot} · ${error.command}`
+      line.append(span('diag-what', what), span('diag-msg', error.message))
+      box.append(line)
+    }
+    if (listFailed) {
+      const hint = el('div', 'diag-hint')
+      hint.textContent = '在插件设置里填 cliPath（orca executable），指向这台机器的 orca 启动器。'
+      box.append(hint)
+    }
+    diagnostics.append(box)
   }
 
   function bold(text: string): HTMLElement {
@@ -1228,6 +1301,7 @@ export async function mountView(frame: OrcaFrameApi): Promise<ViewHandle> {
 
   function render(): void {
     renderToolbar()
+    renderDiagnostics()
     if (state.view === 'source') {
       renderSource()
       detailPanel.hidden = true

@@ -46,6 +46,8 @@ function snapshot(): BotsSnapshot {
       CI: []
     },
     errorsByBot: {},
+    cli: '/Applications/Orca.app/Contents/Resources/bin/orca',
+    environment: '',
     fetchedAt: 1_700_000_000_000
   }
 }
@@ -74,7 +76,9 @@ type Mounted = {
   unmount(): void
 }
 
-async function mountEditor(overrides: { text?: string; readOnly?: boolean } = {}): Promise<Mounted> {
+async function mountEditor(
+  overrides: { text?: string; readOnly?: boolean; snapshot?: BotsSnapshot } = {}
+): Promise<Mounted> {
   const dom = installDom()
   const host = mockEditorHost({ text: overrides.text ?? SAMPLE }, { readOnly: overrides.readOnly })
   const presses: { botName: string; title: string }[] = []
@@ -87,7 +91,7 @@ async function mountEditor(overrides: { text?: string; readOnly?: boolean } = {}
   let detailAnswer: unknown = null
   const bridge = {
     async request(name: string, input: { botName?: string; title?: string; number?: number; text?: string }) {
-      if (name === 'bots.snapshot') return snapshot()
+      if (name === 'bots.snapshot') return overrides.snapshot ?? snapshot()
       if (name === 'task.assign') {
         presses.push({ botName: input.botName ?? '', title: input.title ?? '' })
         return { botName: input.botName, title: input.title, at: 1, messageId: 'm-1', taskId: null, ok: true }
@@ -564,5 +568,75 @@ test('a safe link opens externally and does not open the panel', async () => {
 test('setting a task done from the file sorts it below the active ones', async () => {
   const view = await mountEditor({ text: '- [todo] 甲\n- [todo] 乙\n- [todo] 丙' })
   assert.deepEqual(titles(view), ['丙', '乙', '甲'], 'newest active first')
+  view.unmount()
+})
+
+/* ------------------------------ diagnostics bar ------------------------------ */
+
+function diagnosticsBar(view: Mounted): FakeElement {
+  return clickable(view.files.body.querySelector('.diagnostics'))
+}
+
+test('the diagnostics bar names the CLI that answered and this machine by default', async () => {
+  const view = await mountEditor()
+  const bar = diagnosticsBar(view)
+  assert.equal(bar.hidden, false)
+  assert.ok(text(bar).includes('/Applications/Orca.app/Contents/Resources/bin/orca'), text(bar))
+  assert.ok(text(bar).includes('本机'), text(bar))
+  assert.equal(bar.querySelectorAll('.diag-error').length, 0)
+  view.unmount()
+})
+
+test('the diagnostics bar shows the selected environment', async () => {
+  const view = await mountEditor({ snapshot: { ...snapshot(), environment: 'office-mac' } })
+  const bar = diagnosticsBar(view)
+  assert.ok(text(bar).includes('office-mac'), text(bar))
+  view.unmount()
+})
+
+test('a failed bot list is shown first with the CLI path hint, and can collapse', async () => {
+  const failed = {
+    ...snapshot(),
+    bots: [],
+    itemsByBot: {},
+    worksByBot: {},
+    cli: '',
+    errorsByBot: { '': [{ command: 'bot list', message: 'spawn C:\\Orca\\orca.exe ENOENT (exit code 1)' }] }
+  }
+  const view = await mountEditor({ snapshot: failed })
+  const bar = diagnosticsBar(view)
+  const fatal = bar.querySelectorAll('.diag-error.fatal')
+  assert.equal(fatal.length, 1)
+  assert.ok(text(fatal[0]).includes('bot list 失败'), text(fatal[0]))
+  assert.ok(text(fatal[0]).includes('spawn C:\\Orca\\orca.exe ENOENT'), text(fatal[0]))
+  assert.ok(text(bar).includes('cliPath'), 'the hint names the setting')
+  assert.ok(bar.querySelector('.diag-errors.has-fatal'), 'the strip is marked dangerous')
+  assert.ok(text(bar.querySelector('.diag-toggle')).includes('1 条 CLI 错误'))
+
+  clickable(bar.querySelector('.diag-toggle')).fire('click')
+  assert.equal(bar.querySelectorAll('.diag-error').length, 0, 'collapsed')
+  assert.ok(text(bar.querySelector('.diag-toggle')).includes('▸'))
+  clickable(bar.querySelector('.diag-toggle')).fire('click')
+  assert.equal(bar.querySelectorAll('.diag-error').length, 1, 'expanded again')
+  view.unmount()
+})
+
+test('each bot names the command that failed, next to the environment', async () => {
+  const failed = {
+    ...snapshot(),
+    environment: 'office-mac',
+    errorsByBot: {
+      Alex: [{ command: 'bot item list', message: 'item list timed out (ETIMEDOUT)' }],
+      CI: [{ command: 'bot work list', message: 'work list failed (exit code 2)' }]
+    }
+  }
+  const view = await mountEditor({ snapshot: failed })
+  const bar = diagnosticsBar(view)
+  const rows = bar.querySelectorAll('.diag-error')
+  assert.equal(rows.length, 2)
+  assert.ok(text(bar).includes('@Alex · bot item list'), text(bar))
+  assert.ok(text(bar).includes('@CI · bot work list'), text(bar))
+  assert.ok(text(bar).includes('office-mac'), text(bar))
+  assert.ok(text(bar).includes('item list timed out'), text(bar))
   view.unmount()
 })

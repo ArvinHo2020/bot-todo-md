@@ -30,6 +30,8 @@ function snapshot(partial: Partial<BotsSnapshot> = {}): BotsSnapshot {
     itemsByBot: {},
     worksByBot: {},
     errorsByBot: {},
+    cli: '/usr/local/bin/orca',
+    environment: '',
     fetchedAt: 1,
     ...partial
   }

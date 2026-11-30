@@ -40,6 +40,8 @@ function snapshot(): BotsSnapshot {
       zt: [{ id: 'w2', title: '补录今日开发与缺陷验证工时', agent: 'claude', state: 'working', dispatchId: 'd2', workspace: 'main', startedAt: now - 60_000 }]
     },
     errorsByBot: {},
+    cli: '/Applications/Orca.app/Contents/Resources/bin/orca',
+    environment: '',
     fetchedAt: now - 20_000
   }
 }

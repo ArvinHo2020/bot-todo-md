@@ -47,14 +47,24 @@ export type BotWork = {
   pr?: string | null
 }
 
-/** Why a bot's items or work are missing: the CLI failed, and this is what it said. */
-export type BotError = { message: string }
+/** Why a bot's items or work are missing: which command failed, and what the CLI said. */
+export type BotError = {
+  /** The command that failed, as the editor names it: `bot list`, `bot item list`, `bot work list`. */
+  command: string
+  /** The CLI's error text, including its exit code when it had one. */
+  message: string
+}
 
 export type BotsSnapshot = {
   bots: BotSummary[]
   itemsByBot: Record<string, BotItem[]>
   worksByBot: Record<string, BotWork[]>
-  errorsByBot: Record<string, BotError>
+  /** Failed commands per bot name; the empty key is a `bot list` failure that stopped the refresh. */
+  errorsByBot: Record<string, BotError[]>
+  /** The orca executable that answered `bot list`; empty when none could be started. */
+  cli: string
+  /** The environment selector the snapshot was read with; empty means this machine. */
+  environment: string
   fetchedAt: number
 }
 

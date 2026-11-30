@@ -4,7 +4,20 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { win32 as winPath } from 'node:path'
 
-export type CliResult<T> = { ok: true; value: T } | { ok: false; error: string; missing?: boolean }
+export type CliResult<T> =
+  | {
+      ok: true
+      value: T
+      /** The executable that answered; empty when a test seam supplied the value. */
+      command?: string
+    }
+  | {
+      ok: false
+      error: string
+      missing?: boolean
+      /** The executable that answered with an error; empty when none could be started. */
+      command?: string
+    }
 
 export type RunOptions = {
   /** Absolute path or command name; when empty, the resolution order below decides. */
@@ -238,16 +251,39 @@ export async function runCli<T>(options: RunOptions, exec: Exec = defaultExec): 
         (error, stdout, stderr) => {
           const out = typeof stdout === 'string' ? stdout : ''
           const parsed = parseEnvelope<T>(out)
-          if (parsed) return done(parsed)
+          if (parsed) {
+            // A CLI that reports a failure in its envelope still exited non-zero; keep that code.
+            const failure =
+              parsed.ok || !error
+                ? parsed
+                : { ...parsed, error: failureText(command, options.args, error, '', parsed.error) }
+            return done({ ...failure, command })
+          }
           if (missingBinary(error)) return done({ ok: false, error: `not found: ${command}`, missing: true })
-          const text = (stderr || out || error?.message || '').trim()
-          done({ ok: false, error: text || `no output from: ${command} ${options.args.join(' ')}` })
+          done({ ok: false, error: failureText(command, options.args, error, stderr, out), command })
         }
       )
     })
     if (result.ok || !result.missing) return result
   }
   return { ok: false, error: notFoundError(candidates, options.cliPath), missing: true }
+}
+
+/**
+ * What a failed call reports: the CLI's own words, plus the exit code or signal that ended it, so
+ * the editor can tell a crash from an empty answer.
+ */
+export function failureText(
+  command: string,
+  args: readonly string[],
+  error: ExecFailure | null,
+  stderr: string,
+  stdout: string
+): string {
+  const base = (stderr || stdout || error?.message || '').trim() || `no output from: ${command} ${args.join(' ')}`
+  const code = error?.code
+  const suffix = typeof code === 'number' ? `exit code ${code}` : typeof code === 'string' ? code : ''
+  return suffix && !base.includes(suffix) ? `${base} (${suffix})` : base
 }
 
 /** Reads the CLI's JSON envelope; the CLI prints one object, sometimes with a message after it. */

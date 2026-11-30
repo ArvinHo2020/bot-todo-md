@@ -6,6 +6,7 @@ import type {
   AssignInput,
   AssignResult,
   Assignment,
+  BotError,
   BotItem,
   BotsSnapshot,
   BotSummary,
@@ -133,9 +134,12 @@ function compact<T>(rows: (T | null)[]): T[] {
   return rows.filter((row): row is T => row !== null)
 }
 
-export async function readCliSettings(orca: OrcaWorkerApi): Promise<{ cliPath: string; maxBots: number }> {
+export async function readCliSettings(
+  orca: OrcaWorkerApi
+): Promise<{ cliPath: string; maxBots: number; environment: string }> {
   let cliPath = ''
   let maxBots = 20
+  let environment = ''
   try {
     const value = await orca.settings.get('cliPath')
     if (typeof value === 'string') cliPath = value
@@ -148,19 +152,36 @@ export async function readCliSettings(orca: OrcaWorkerApi): Promise<{ cliPath: s
   } catch {
     /* keep the default */
   }
-  return { cliPath, maxBots }
+  try {
+    const value = await orca.settings.get('environment')
+    if (typeof value === 'string') environment = value.trim()
+  } catch {
+    /* keep the default */
+  }
+  return { cliPath, maxBots, environment }
+}
+
+/** A paired server selector on a bot command; empty means this machine, so no flag is passed. */
+function withEnvironment(args: string[], environment: string): string[] {
+  return environment ? [...args, '--environment', environment] : args
 }
 
 export async function fetchSnapshot(orca: OrcaWorkerApi): Promise<BotsSnapshot> {
-  const { cliPath, maxBots } = await readCliSettings(orca)
-  const list = await cliRunner<unknown>({ args: ['bot', 'list', '--json'], cliPath, timeoutMs: 30_000 })
+  const { cliPath, maxBots, environment } = await readCliSettings(orca)
+  const list = await cliRunner<unknown>({
+    args: withEnvironment(['bot', 'list', '--json'], environment),
+    cliPath,
+    timeoutMs: 30_000
+  })
   if (!list.ok) {
     orca.log(`orca bot list failed: ${list.error}`)
     return {
       bots: [],
       itemsByBot: {},
       worksByBot: {},
-      errorsByBot: { '': { message: list.error } },
+      errorsByBot: { '': [{ command: 'bot list', message: list.error }] },
+      cli: list.command ?? '',
+      environment,
       fetchedAt: Date.now()
     }
   }
@@ -168,39 +189,58 @@ export async function fetchSnapshot(orca: OrcaWorkerApi): Promise<BotsSnapshot> 
   const bots = compact(readBots(list.value).map(normalizeBot)).slice(0, maxBots)
   const itemsByBot: Record<string, BotItem[]> = {}
   const worksByBot: Record<string, BotWork[]> = {}
-  const errorsByBot: Record<string, { message: string }> = {}
+  const errorsByBot: Record<string, BotError[]> = {}
 
   await Promise.all(
     bots.map(async (bot) => {
       const [items, works] = await Promise.all([
         cliRunner<unknown>({
-          args: ['bot', 'item', 'list', '--bot', bot.name, '--all', '--limit', '50', '--json'],
+          args: withEnvironment(
+            ['bot', 'item', 'list', '--bot', bot.name, '--all', '--limit', '50', '--json'],
+            environment
+          ),
           cliPath,
           timeoutMs: 45_000
         }),
-        cliRunner<unknown>({ args: ['bot', 'work', 'list', '--bot', bot.name, '--json'], cliPath, timeoutMs: 45_000 })
+        cliRunner<unknown>({
+          args: withEnvironment(['bot', 'work', 'list', '--bot', bot.name, '--json'], environment),
+          cliPath,
+          timeoutMs: 45_000
+        })
       ])
+      const errors: BotError[] = []
       if (items.ok) {
         itemsByBot[bot.name] = compact(readRows(items.value).map(normalizeItem))
       } else {
         itemsByBot[bot.name] = []
-        errorsByBot[bot.name] = { message: `items: ${items.error}` }
+        errors.push({ command: 'bot item list', message: items.error })
       }
       if (works.ok) {
         worksByBot[bot.name] = compact(readRows(works.value).map(normalizeWork))
       } else {
         worksByBot[bot.name] = []
-        errorsByBot[bot.name] = { message: `work: ${works.error}` }
+        errors.push({ command: 'bot work list', message: works.error })
       }
+      if (errors.length > 0) errorsByBot[bot.name] = errors
     })
   )
 
-  return { bots, itemsByBot, worksByBot, errorsByBot, fetchedAt: Date.now() }
+  return {
+    bots,
+    itemsByBot,
+    worksByBot,
+    errorsByBot,
+    cli: list.command ?? '',
+    environment,
+    fetchedAt: Date.now()
+  }
 }
 
 async function readSnapshotCache(orca: OrcaWorkerApi): Promise<BotsSnapshot | null> {
   const raw = (await orca.storage.get(SNAPSHOT_KEY)) as BotsSnapshot | null
   if (!raw || typeof raw !== 'object' || !Array.isArray(raw.bots)) return null
+  const errors = raw.errorsByBot as unknown
+  if (!errors || typeof errors !== 'object' || !Object.values(errors).every(Array.isArray)) return null
   return raw
 }
 
@@ -270,15 +310,16 @@ export async function assign(orca: OrcaWorkerApi, input: AssignInput): Promise<A
   if (!botName) throw Object.assign(new Error('botName is required'), { code: 'invalid_params' })
   if (!title) throw Object.assign(new Error('title is required'), { code: 'invalid_params' })
 
-  const { cliPath } = await readCliSettings(orca)
+  const { cliPath, environment } = await readCliSettings(orca)
   const subject = buildSubject(title)
   const body = buildBody({ ...input, title, botName })
-  // No --chat: the handoff lands in the bot's Home Chat, whoever sent it.
-  const sent = await cliRunner<unknown>({
-    args: ['orchestration', 'send', '--to', `bot:${botName}`, '--type', 'handoff', '--subject', subject, '--body', body, '--json'],
-    cliPath,
-    timeoutMs: 60_000
-  })
+  // No --chat: the handoff lands in the bot's Home Chat, whoever sent it. A paired server is named
+  // with --on: `orchestration send` refuses --environment from an agent and pairs --on with --to
+  // bot:<name> for another computer's bot.
+  const args = ['orchestration', 'send']
+  if (environment) args.push('--on', environment)
+  args.push('--to', `bot:${botName}`, '--type', 'handoff', '--subject', subject, '--body', body, '--json')
+  const sent = await cliRunner<unknown>({ args, cliPath, timeoutMs: 60_000 })
 
   const at = Date.now()
   const result: AssignResult = sent.ok
@@ -382,13 +423,17 @@ export async function itemDetail(orca: OrcaWorkerApi, input: { botName: string; 
   if (!botName || !Number.isFinite(number)) {
     throw Object.assign(new Error('botName and number are required'), { code: 'invalid_params' })
   }
-  const { cliPath } = await readCliSettings(orca)
-  const uid = input.uid || (await findItemUid(orca, cliPath, botName, number))
+  const { cliPath, environment } = await readCliSettings(orca)
+  const uid = input.uid || (await findItemUid(orca, cliPath, environment, botName, number))
   if (!uid) {
     orca.log(`item ${number} of @${botName} not found in its item list`)
     return null
   }
-  const shown = await cliRunner<unknown>({ args: ['bot', 'item', 'show', uid, '--json'], cliPath, timeoutMs: 45_000 })
+  const shown = await cliRunner<unknown>({
+    args: withEnvironment(['bot', 'item', 'show', uid, '--json'], environment),
+    cliPath,
+    timeoutMs: 45_000
+  })
   if (!shown.ok) {
     orca.log(`orca bot item show failed: ${shown.error}`)
     throw Object.assign(new Error(shown.error), { code: 'action_failed' })
@@ -399,6 +444,7 @@ export async function itemDetail(orca: OrcaWorkerApi, input: { botName: string; 
 async function findItemUid(
   orca: OrcaWorkerApi,
   cliPath: string,
+  environment: string,
   botName: string,
   number: number
 ): Promise<string | null> {
@@ -406,7 +452,7 @@ async function findItemUid(
   const fromCache = Array.isArray(cached) ? cached.find((item) => item.number === number) : undefined
   if (fromCache?.uid) return fromCache.uid
   const listed = await cliRunner<unknown>({
-    args: ['bot', 'item', 'list', '--bot', botName, '--all', '--limit', '100', '--json'],
+    args: withEnvironment(['bot', 'item', 'list', '--bot', botName, '--all', '--limit', '100', '--json'], environment),
     cliPath,
     timeoutMs: 45_000
   })
@@ -426,14 +472,14 @@ export async function itemComment(orca: OrcaWorkerApi, input: ItemCommentInput):
   }
   if (!text) throw Object.assign(new Error('text is required'), { code: 'invalid_params' })
 
-  const { cliPath } = await readCliSettings(orca)
-  const uid = input.uid || (await findItemUid(orca, cliPath, botName, number))
+  const { cliPath, environment } = await readCliSettings(orca)
+  const uid = input.uid || (await findItemUid(orca, cliPath, environment, botName, number))
   if (!uid) {
     return { ok: false, botName, number, at, error: `item #${number} of @${botName} not found` }
   }
   const posted = await cliRunner<unknown>({
     // --text carries the comment as one argv element, never through a shell.
-    args: ['bot', 'item', 'comment', uid, '--text', text, '--json'],
+    args: withEnvironment(['bot', 'item', 'comment', uid, '--text', text, '--json'], environment),
     cliPath,
     timeoutMs: 45_000
   })
