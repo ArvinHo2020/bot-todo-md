@@ -13,9 +13,14 @@ import {
   type Exec,
   type ExecFailure
 } from './cli'
-import { normalizeZentaoTitle, type ParsedTask, type TaskState, type ZentaoBug } from './markdown'
+import { normalizeZentaoTitle, type ZentaoBug } from './markdown'
+import type { ZentaoStates } from './zentao-state'
 
 export type { ZentaoBug } from './markdown'
+// The browser-safe half lives in zentao-state.ts; these re-exports keep existing imports working.
+// The editor frame imports zentao-state.ts directly and must never load this file (it pulls in Node).
+export { effectiveTaskState } from './zentao-state'
+export type { ZentaoLineState, ZentaoStateEntry, ZentaoStates } from './zentao-state'
 
 /** The script the probe order looks for. */
 export const ZENTAO_SCRIPT_NAME = 'get_zentao_assigned_bugs.py'
@@ -27,22 +32,6 @@ export const ZENTAO_KEY_PREFIX = 'zentao:'
 export function zentaoKey(id: number): string {
   return `${ZENTAO_KEY_PREFIX}${id}`
 }
-
-/**
- * A bug's state as every open editor shows it, keyed by bug number in storage. The table is the
- * source of truth across files: the line text in each file is never rewritten from it.
- */
-export type ZentaoStateEntry = {
-  status: TaskState
-  title: string
-  updatedAt: number
-}
-
-/** A JSON object keyed by bug number, e.g. `{ "38103": { status: "pending", ... } }`. */
-export type ZentaoStates = Record<string, ZentaoStateEntry>
-
-/** What the editor reports about its own lines, so a first sync can keep a hand-set state. */
-export type ZentaoLineState = { id: number; status: TaskState; title?: string }
 
 export type ZentaoSyncResult = {
   ok: boolean
@@ -241,13 +230,4 @@ export async function runZentaoQuery(options: ZentaoRunOptions): Promise<ZentaoQ
     ok: false,
     error: `找不到可用的 Python 解释器（已尝试：${tried.join('；')}）。Windows 需要 python 或 py -3，其它平台需要 python3。`
   }
-}
-
-/** The state a line shows: the table wins for a bound bug, the line's own token otherwise. */
-export function effectiveTaskState(
-  task: Pick<ParsedTask, 'zentao' | 'state'>,
-  states: ZentaoStates
-): TaskState {
-  if (typeof task.zentao !== 'number') return task.state
-  return states[String(task.zentao)]?.status ?? task.state
 }

@@ -39,7 +39,7 @@ import {
   type TaskState,
   type TodoDoc
 } from '../markdown'
-import { effectiveTaskState, type ZentaoLineState, type ZentaoStates } from '../zentao'
+import { effectiveTaskState, type ZentaoLineState, type ZentaoStates } from '../zentao-state'
 import { classifyLines, isSafeUrl, parseInline, type InlineNode, type LineKind } from './markdown-view'
 import { start } from './sync'
 import { STYLE } from './style'

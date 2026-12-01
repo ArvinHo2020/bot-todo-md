@@ -1,7 +1,7 @@
 {
   "name": "bot-todo-md",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Orca plugin: an inline, interactive editor for .todo.md files with bot status and read-only Zentao sync; no runtime dependencies.",
   "type": "module",
   "scripts": {

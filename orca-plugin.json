@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "bot-todo-md",
   "name": "Bot Todo Markdown",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "An inline, interactive editor for .todo.md files: click status badges, assign tasks to a bot's Home Chat, sync read-only Zentao bugs by ZT-number, and see each bot's live item status under the task — while the file on disk stays clean Markdown.",
   "license": "MIT",
   "repository": "https://github.com/ArvinHo2020/bot-todo-md",
